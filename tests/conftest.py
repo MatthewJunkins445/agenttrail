@@ -1,4 +1,5 @@
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,28 @@ def write_log(path, records):
     lines = [r if isinstance(r, str) else json.dumps(r) for r in records]
     path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
     return path
+
+
+# Control-string introducers, C1 and 7-bit, that a hostile log may never terminate.
+INTRODUCERS = [
+    "\x90", "\x98", "\x9b", "\x9d", "\x9e", "\x9f",
+    "\x1bP", "\x1bX", "\x1b[", "\x1b]", "\x1b^", "\x1b_",
+    "\x90\x98\x9d\x9e\x9f", "\x9d\x9b0;", "\x1b]\x9d\x9d\x9d",
+]  # fmt: skip
+
+
+def growth(work, small, large):
+    """How many times longer work(large) takes than work(small), best of several runs."""
+
+    def best(argument):
+        times = []
+        for _ in range(3):
+            start = time.perf_counter()
+            work(argument)
+            times.append(time.perf_counter() - start)
+        return min(times)
+
+    return best(large) / best(small)
 
 
 @pytest.fixture

@@ -3,6 +3,7 @@ import time
 import pytest
 
 from agenttrail.sanitize import clean
+from conftest import INTRODUCERS, growth
 
 FAKE = "FAKE" * 9
 
@@ -28,6 +29,20 @@ FAKE = "FAKE" * 9
 )
 def test_strips_terminal_control(raw, expected):
     assert clean(raw) == expected
+
+
+@pytest.mark.parametrize("terminator", ["\x07", "\x9c", "\x1b\\"])
+@pytest.mark.parametrize("introducer", ["\x90", "\x98", "\x9d", "\x9e", "\x9f", "\x1bP", "\x1bX", "\x1b]", "\x1b^", "\x1b_"])
+def test_control_strings_are_stripped_only_when_terminated(introducer, terminator):
+    assert clean(f"a{introducer}x\x9d\x9b31my{terminator}b") == "ab"
+    assert clean(f"a{introducer}x\x9d\x9b31my\x1b[0mb") == "axyb"
+    assert clean(f"a{introducer}x\x9d\x9b31my") == "axy"
+
+
+@pytest.mark.parametrize("introducer", INTRODUCERS, ids=ascii)
+def test_unterminated_introducers_take_linear_time(introducer):
+    # Four times the input takes about 4x as long if linear and 16x if quadratic.
+    assert growth(lambda size: clean(introducer * (size // len(introducer))), 4_000, 16_000) < 10
 
 
 def test_unterminated_osc_does_not_hide_following_text():

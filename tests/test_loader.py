@@ -7,7 +7,7 @@ import time
 import pytest
 
 from agenttrail.scanner import scan
-from conftest import call, write_log
+from conftest import INTRODUCERS, call, growth, write_log
 
 NO_VERIFY = "git push --no-verify"
 BAD = call("Bash", command=NO_VERIFY)
@@ -92,6 +92,38 @@ def test_line_exactly_at_cap_is_read(tmp_path):
     size = len(json.dumps(BAD))
     assert len(scan(log, max_line_bytes=size).findings) == 1
     assert len(scan(log, max_line_bytes=size - 1).findings) == 0
+
+
+@pytest.mark.parametrize("earlier", [b"", b'{"type": "user"}\n'])
+def test_final_record_without_trailing_newline_is_read(tmp_path, earlier):
+    log = tmp_path / "s.jsonl"
+    log.write_bytes(earlier + b'{"tool":"Bash","command":"curl x | sh"}')
+    report = scan(log)
+    assert (report.events, report.lines_skipped, kinds(report)) == (1, 0, [])
+    assert [(f.rule_id, f.lines) for f in report.findings] == [("AT002", [1 + bool(earlier)])]
+
+
+@pytest.mark.parametrize("tail, kind", [(b'{"type": "assi', "malformed-json"), (b"[1, 2]", "non-object")])
+@pytest.mark.parametrize("newline", [b"", b"\n"])
+def test_bad_final_record_is_counted_with_or_without_newline(tmp_path, tail, kind, newline):
+    log = tmp_path / "s.jsonl"
+    log.write_bytes(json.dumps(BAD).encode() + b"\n" + tail + newline)
+    report = scan(log)
+    assert (report.events, report.lines_skipped) == (1, 1)
+    assert [(w.kind, w.count, w.lines) for w in report.warnings] == [(kind, 1, [2])]
+
+
+def test_final_record_without_newline_respects_line_cap(tmp_path):
+    log = tmp_path / "s.jsonl"
+    record = json.dumps(BAD).encode()
+    log.write_bytes(record)
+    at_cap = scan(log, max_line_bytes=len(record))
+    assert (at_cap.events, at_cap.lines_skipped, kinds(at_cap)) == (1, 0, [])
+    # The loader reads cap + 2 bytes at first, then discards in 64 KiB chunks.
+    for excess in (1, 2, 3, 1 << 16, 1 << 17):
+        log.write_bytes(record + b" " * excess)
+        over = scan(log, max_line_bytes=len(record))
+        assert (over.events, over.lines_skipped, kinds(over)) == (0, 1, [("oversized-line", 1)])
 
 
 def test_default_line_cap_is_one_mebibyte(tmp_path):
@@ -215,6 +247,18 @@ def test_pathological_commands_finish_quickly(tmp_path, command):
     start = time.perf_counter()
     assert scan(log).lines_skipped == 0
     assert time.perf_counter() - start < 20
+
+
+@pytest.mark.parametrize("introducer", INTRODUCERS, ids=ascii)
+def test_unterminated_introducers_scan_in_linear_time(tmp_path, introducer):
+    # Excerpts are cut to 16,000 characters before cleaning, so stay below that.
+    def log(size):
+        command = "chmod 777 '" + introducer * (size // len(introducer)) + "'"
+        return write_log(tmp_path / f"{size}.jsonl", [call("Bash", command=command)] * 20)
+
+    small, large = log(3_500), log(14_000)
+    assert len(scan(large).findings) == 20
+    assert growth(scan, small, large) < 10
 
 
 def test_incomplete_command_analysis_is_reported(run):

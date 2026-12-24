@@ -22,11 +22,13 @@ class _ArgumentParser(argparse.ArgumentParser):
         self.exit(EXIT_ERROR, f"{self.prog}: error: {clean(message)}\n")
 
 
-def _at_least(minimum: int) -> Callable[[str], int]:
+def _integer(minimum: int, maximum: int | None = None) -> Callable[[str], int]:
     def integer(text: str) -> int:
         value = int(text)
         if value < minimum:
             raise argparse.ArgumentTypeError(f"must be at least {minimum}")
+        if maximum is not None and value > maximum:
+            raise argparse.ArgumentTypeError(f"must be at most {maximum}")
         return value
 
     return integer
@@ -42,16 +44,24 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", help="print structured JSON instead of text")
     parser.add_argument(
         "--window",
-        type=_at_least(0),
+        type=_integer(0),
         default=DEFAULT_WINDOW,
         metavar="N",
         help="how many tool calls apart the steps of a chain may be (default: %(default)s)",
     )
     parser.add_argument(
-        "--max-line-bytes", type=_at_least(1), default=DEFAULT_MAX_LINE_BYTES, metavar="N", help="default: %(default)s"
+        "--max-line-bytes",
+        type=_integer(1, sys.maxsize),
+        default=DEFAULT_MAX_LINE_BYTES,
+        metavar="N",
+        help="default: %(default)s",
     )
     parser.add_argument(
-        "--max-file-bytes", type=_at_least(1), default=DEFAULT_MAX_FILE_BYTES, metavar="N", help="default: %(default)s"
+        "--max-file-bytes",
+        type=_integer(1, sys.maxsize),
+        default=DEFAULT_MAX_FILE_BYTES,
+        metavar="N",
+        help="default: %(default)s",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser

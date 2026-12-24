@@ -6,14 +6,15 @@ import re
 
 REDACTED = "[REDACTED]"
 
-# Possessive quantifiers keep these linear on hostile input. An unterminated
-# string sequence falls through to the last branch, so it cannot swallow (and
-# thereby hide) the text that follows it.
+# Possessive quantifiers keep these linear on hostile input. The string branch
+# also matches when the terminator is missing: failing there would rescan the
+# same text from every later introducer, which is quadratic.
 _ANSI = re.compile(
     r"(?:\x1b\[|\x9b)[0-?]*+[ -/]*+[@-~]"
-    r"|(?:\x1b[\]PX^_]|[\x9d\x90\x98\x9e\x9f])[^\x07\x1b\x9c]*+(?:\x07|\x1b\\|\x9c)"
+    r"|(?:\x1b[\]PX^_]|[\x9d\x90\x98\x9e\x9f])(?P<body>[^\x07\x1b\x9c]*+)(?P<end>\x07|\x1b\\|\x9c)?"
     r"|\x1b[ -/]*+[0-~]?"
 )
+_C1_CSI = re.compile(r"\x9b[0-?]*+[ -/]*+[@-~]")
 _CONTROL = re.compile(
     "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\xad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]"
 )
@@ -57,13 +58,24 @@ _SECRETS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 
+def _strip_ansi(match: re.Match[str]) -> str:
+    """Drop a sequence, but keep the text after an unterminated string introducer.
+
+    Otherwise a lone introducer could hide what follows it. That text holds no
+    ESC and no terminator, so C1 CSI is the only sequence left to strip from it.
+    """
+    if match["body"] is None or match["end"] is not None:
+        return ""
+    return _C1_CSI.sub("", match["body"])
+
+
 def clean(text: str, limit: int | None = None) -> str:
     """Return text as one printable line, redacted first and truncated last."""
     if limit is not None:
         # Bounds work on huge input, far enough past the limit not to expose a
         # half-cut secret in the visible part.
         text = text[: limit * 80]
-    text = _CONTROL.sub("", _ANSI.sub("", text))
+    text = _CONTROL.sub("", _ANSI.sub(_strip_ansi, text))
     text = _SURROGATE.sub("\ufffd", text)
     for pattern, replacement in _SECRETS:
         text = pattern.sub(replacement, text)

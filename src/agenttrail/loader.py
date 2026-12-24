@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -150,13 +151,16 @@ class LogFile:
     def _lines(self, stream: Any) -> Iterator[tuple[int, bytes]]:
         budget = self._max_file
         number = 0
-        while raw := stream.readline(self._max_line + 2):
+        limit = min(self._max_line + 2, sys.maxsize)  # readline() rejects anything larger.
+        while raw := stream.readline(limit):
             number += 1
             budget -= len(raw)
             oversized = len(raw.rstrip(b"\r\n")) > self._max_line
-            while not raw.endswith(b"\n") and (raw := stream.readline(1 << 16)):
+            # Discard the rest of a long line. At end of file there is no rest.
+            tail = raw
+            while not tail.endswith(b"\n") and (tail := stream.readline(1 << 16)):
                 oversized = True
-                budget -= len(raw)
+                budget -= len(tail)
             if budget < 0:  # The file grew after its size was checked.
                 self._warnings.add("oversized-file", self.name)
                 return
