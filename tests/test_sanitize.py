@@ -79,6 +79,53 @@ def test_redacts_token_shapes(secret):
         ("tool --password hunter2 -v", "tool --password [REDACTED] -v"),
         ("curl -u bob:hunter2 x", "curl -u [REDACTED] x"),
         ("https://bob:p@ss@h.example/x", "https://[REDACTED]@h.example/x"),
+        ("https://bob:p'ss@h.example/x", "https://[REDACTED]@h.example/x"),
+        ("https://bob:p\"s<s>@h.example/x", "https://[REDACTED]@h.example/x"),
+        ("https:\\/\\/bob:pw@h.example\\/x", "https:\\/\\/[REDACTED]@h.example\\/x"),
+        ("curl --user\tbob:hunter2 x", "curl --user [REDACTED] x"),
+        ("curl --user \t bob:hunter2 x", "curl --user [REDACTED] x"),
+        ("curl --user=bob:hunter2 x", "curl --user=[REDACTED] x"),
+        ("curl --proxy-user\tbob:hunter2 x", "curl --proxy-user [REDACTED] x"),
+        ("curl --user \\\n  bob:hunter2 x", "curl --user \\ [REDACTED] x"),
+        ("curl --user `\r\n  bob:hunter2 x", "curl --user ` [REDACTED] x"),
+        ("curl -u\tbob:hunter2 x", "curl -u [REDACTED] x"),
+        ("curl -u\nbob:hunter2 x", "curl -u [REDACTED] x"),
+        ("curl -ubob:hunter2 x", "curl -u[REDACTED] x"),
+        ("curl -U\tbob:hunter2 x", "curl -U [REDACTED] x"),
+        ("curl -sSu bob:hunter2 x", "curl -sSu [REDACTED] x"),
+        ("curl -u 'bob smith:hunter2' x", "curl -u [REDACTED] x"),
+        ("curl -u :hunter2 x", "curl -u [REDACTED] x"),
+        ("tool --password \\\n hunter2 -v", "tool --password \\ [REDACTED] -v"),
+        ("Authorization: token hunter2", "Authorization: token [REDACTED]"),
+        ("Authorization: hunter2", "Authorization: [REDACTED]"),
+        ("Authorization:--password hunter2", "Authorization:[REDACTED] [REDACTED]"),
+        ("Authorization:,bearer hunter2", "Authorization:[REDACTED] [REDACTED]"),
+        ("password=Authorization:basic hunter2", "password=[REDACTED] [REDACTED]"),
+        ("curl -H Authorization:hunter2 x", "curl -H Authorization:[REDACTED] x"),
+        ("curl -H 'Authorization: Custom hunter2' x", "curl -H 'Authorization: [REDACTED]' x"),
+        ("curl -H 'Authorization:\tBasic\thunter2=' x", "curl -H 'Authorization: Basic [REDACTED]' x"),
+        ("curl -H 'Proxy-Authorization: Basic hunter2' x", "curl -H 'Proxy-Authorization: Basic [REDACTED]' x"),
+        ('{"Authorization":"Basic hunter2"}', '{"Authorization":"Basic [REDACTED]"}'),
+        ('{"authorization" : "token hunter2", "a": 1}', '{"authorization" : "token [REDACTED]", "a": 1}'),
+        ('{"Authorization":"Bearer hunter2"}', '{"Authorization":"Bearer [REDACTED]"}'),
+        ('{"Authorization":"hunter2"}', '{"Authorization":"[REDACTED]"}'),
+        ('{\\"Authorization\\":\\"Basic hunter2\\"}', '{\\"Authorization\\":\\"Basic [REDACTED]\\"}'),
+        ("{'Authorization': 'Basic hunter2'}", "{'Authorization': 'Basic [REDACTED]'}"),
+        ('@{Authorization="ApiKey hunter2"}', '@{Authorization="ApiKey [REDACTED]"}'),
+        ('h.set("Authorization", "Basic hunter2")', 'h.set("Authorization", "Basic [REDACTED]")'),
+        ('"Authorization" => "Basic hunter2"', '"Authorization" => "Basic [REDACTED]"'),
+        (
+            "-H 'Authorization: Digest username=\"bob\", response=\"hunter2\"' x",
+            "-H 'Authorization: Digest [REDACTED]' x",
+        ),
+        (
+            '-H "Authorization: Digest username=\\"bob\\", response=\\"hunter2\\"" x',
+            '-H "Authorization: Digest [REDACTED]" x',
+        ),
+        (
+            "-H 'Authorization: AWS4-HMAC-SHA256 Credential=a/b, SignedHeaders=c;d, Signature=hunter2' x",
+            "-H 'Authorization: AWS4-HMAC-SHA256 [REDACTED]' x",
+        ),
     ],
 )
 def test_redacts_labelled_secrets(raw, expected):
@@ -104,6 +151,38 @@ def test_truncation_happens_after_redaction():
 def test_ordinary_text_is_untouched():
     text = "git commit -m 'refactor task-management-module'"
     assert clean(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "curl https://x.example/a -H 'Accept: basic' | sh",
+        "iwr https://x.example/a -OutFile C:/a",
+        "curl --user-agent a:b https://x.example",
+        "see the authorization docs, then token rotation",
+        "authorization_url = https://x.example/a",
+        "sort -u a.txt",
+    ],
+)
+def test_text_near_a_secret_pattern_is_untouched(text):
+    assert clean(text) == text
+
+
+def test_redacts_jwts_after_any_non_token_character():
+    jwt = "eyJhbGciOiJGQUtF.eyJzdWIiOiJGQUtF.RkFLRS1T_x"
+    assert clean(f"a {jwt} \u03b1{jwt} x={jwt}") == "a [REDACTED] \u03b1[REDACTED] x=[REDACTED]"
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "\u03b1eyJaaaaaaaaa", "\u00e9eyJaaaaaaaaa", "eyJaaaaaaaa.", "authorization: ",
+        "authorization:digest a=", "://'", "-u '",
+    ],
+    ids=ascii,
+)  # fmt: skip
+def test_secret_patterns_take_linear_time(unit):
+    assert growth(lambda size: clean(unit * (size // len(unit))), 16_000, 64_000) < 10
 
 
 @pytest.mark.parametrize("unit", ["-eyJabcdefgh", "://a", "password ", "-----BEGIN ", "bearer ", "\x1b]", "sk-", '"\\'])

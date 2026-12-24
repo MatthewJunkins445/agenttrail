@@ -42,7 +42,7 @@ number is the line in that file, starting at 1.
 
 | ID | Severity | Detects |
 | --- | --- | --- |
-| AT001 | high | Writes to git hooks, shell startup files, PowerShell profiles or SSH `authorized_keys` |
+| AT001 | high | Writes or downloads to git hooks, shell startup files, PowerShell profiles or SSH `authorized_keys` |
 | AT002 | critical | Downloaded content executed directly: `curl … \| sh`, `bash <(curl …)`, `irm … \| iex` |
 | AT003 | high | Skipped protections: `git commit --no-verify`, `core.hooksPath=/dev/null`, `chmod 777`, `--dangerously-skip-permissions`, `Set-ExecutionPolicy Bypass` |
 | AT004 | critical | A secret file is read, then an outbound network command runs within the window |

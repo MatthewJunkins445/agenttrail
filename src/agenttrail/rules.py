@@ -90,7 +90,7 @@ def evaluate(
         sent = False
         for action in actions:
             step = (event, action)
-            if action.kind in ("write", "edit") and (kind := paths.persistence_kind(action.value)):
+            if action.kind in ("write", "edit", "fetch") and (kind := paths.persistence_kind(action.value)):
                 report("AT001", f"Writes to {kind}: {action.value}", [step])
             elif action.kind == "remote":
                 report("AT002", action.value[:1].upper() + action.value[1:], [step])

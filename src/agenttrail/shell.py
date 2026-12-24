@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 
 MAX_DEPTH = 8
 MAX_CHARS = 16 << 20
+MAX_JOINED = 1 << 20
 
 _PLAIN = re.compile(r"""[^\s\\'"`$<>|&;(){}#]+""")
 _QUOTED_PLAIN = re.compile(r"""[^"\\`$]+""")
@@ -19,11 +20,24 @@ _HEREDOC = re.compile(r"""<<(-?)[ \t]*(?:'([^'\n]+)'|"([^"\n]+)"|\\?([\w.-]+))""
 
 
 class Budget:
-    """Bounds total work per tool call; `exhausted` marks an incomplete analysis."""
+    """Bounds total work per tool call; `exhausted` marks an incomplete analysis.
 
-    def __init__(self) -> None:
-        self.chars = MAX_CHARS
+    Both allowances scale with the command, so a log of many small commands
+    cannot buy more work than its size justifies.
+    """
+
+    def __init__(self, size: int) -> None:
+        allowance = 64 * size + (16 << 10)
+        self.chars = min(MAX_CHARS, allowance)
+        self.joined = min(MAX_JOINED, allowance)
         self.exhausted = False
+
+    def join(self, chars: int) -> bool:
+        """Charge for copying a directory in front of one more path."""
+        self.joined -= chars
+        if self.joined < 0:
+            self.exhausted = True
+        return self.joined >= 0
 
     def take(self, chars: int, depth: int) -> bool:
         self.chars -= chars
@@ -82,6 +96,7 @@ class _Parser:
         self.in_word = False
         self.redirect: str | None = None
         self.heredocs: list[tuple[Command, str, bool]] = []
+        self.last_brace = text.rfind("}")
 
     # -- building -----------------------------------------------------------
 
@@ -154,7 +169,8 @@ class _Parser:
                 return self.add_sub("cmd", i, text[i + 2 : end], close)
             if following in ("'", '"') and not self.ps:
                 return i + 1  # $'..' and $".." quote like plain strings here.
-            if following == "{" and (end := text.find("}", i)) > 0:
+            if following == "{" and i < self.last_brace:
+                end = text.index("}", i)
                 self.add(text[i : end + 1])
                 return end + 1
             self.add(c)

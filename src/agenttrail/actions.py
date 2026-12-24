@@ -6,7 +6,7 @@ import posixpath
 import re
 import shlex
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from agenttrail import paths
@@ -15,7 +15,7 @@ from agenttrail.shell import Budget, Command, Pipeline, Word, parse
 
 MAX_ACTIONS = 1000
 MAX_EXCERPT = 16 << 10
-MAX_PREFIXES = 64
+MAX_WRAPPERS = 64
 
 
 @dataclass(frozen=True)
@@ -50,7 +50,7 @@ def actions_for(event: Event) -> tuple[list[Action], bool]:
         powershell = False
     else:
         powershell = bool(_LOOKS_LIKE_POWERSHELL.search(command))
-    walker = _Walker(powershell)
+    walker = _Walker(powershell, Budget(len(command)))
     walker.script(command)
     return walker.actions, not walker.budget.exhausted
 
@@ -134,6 +134,20 @@ _PS_SWITCHES = {
 # Commands whose arguments are text or patterns, not flags for a nested agent.
 _TEXT_TOOLS = _READERS | _PATTERN_READERS | {"echo", "printf", "git", "gh", "man", "write-host", "write-output"}
 
+# Subcommand -> (short options taking a value, short ones taking it only when
+# glued on, long ones). The same letter can be a switch elsewhere: "commit -s"
+# signs off, "merge -s" names a strategy.
+_GIT_HOOKED: dict[str, tuple[str, str, set[str]]] = {
+    "commit": ("mFCct", "Su", {
+        "--message", "--file", "--author", "--date", "--reuse-message", "--reedit-message", "--template",
+        "--fixup", "--squash", "--trailer", "--cleanup", "--pathspec-from-file",
+    }),
+    "push": ("o", "", {"--repo", "--push-option", "--receive-pack", "--exec"}),
+    "merge": ("mFsX", "S", {"--message", "--file", "--strategy", "--strategy-option", "--cleanup"}),
+    "pull": ("sXjo", "S", {"--strategy", "--strategy-option", "--cleanup", "--upload-pack", "--server-option"}),
+    "rebase": ("sXx", "SC", {"--strategy", "--strategy-option", "--exec", "--onto"}),
+    "am": ("", "SCp", set()),
+}  # fmt: skip
 _GIT_READ_ONLY = {"log", "show", "diff", "status", "rev-parse", "ls-files", "blame", "grep", "cat-file"}
 
 _CURL_LONG = {
@@ -149,6 +163,9 @@ _WGET_LONG = {
     "--timeout", "--tries", "--input-file", "--output-file",
 }  # fmt: skip
 _LOOPBACK = re.compile(r"localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?", re.I)
+_ATTACHED_URL = re.compile(r"(?:--url=|-uri:).", re.I)
+_DOWNLOAD_FILE = re.compile(r"\.DownloadFile\(", re.I)
+_DOWNLOAD_TARGET = re.compile(r"""\s*["']?([^"')]+)""")
 _URL = re.compile(r"""https?://[^\s"'`)]+""", re.I)
 _HTTP_CODE = re.compile(
     r"\b(?:requests|httpx|aiohttp|urllib\d?|http\.client|axios|LWP::|Net::HTTP|open-uri)\b"
@@ -241,36 +258,47 @@ def _name(word: Word) -> str:
     return re.sub(r"^(python|pypy)[\d.]+$", r"\1", base)
 
 
-def _unwrap(command: Command) -> list[Word]:
-    """Drop keywords, assignments and wrappers such as sudo or timeout."""
+def _unwrap(command: Command) -> tuple[list[Word], bool]:
+    """Drop keywords, assignments and wrappers such as sudo or timeout.
+
+    Also returns whether the real command was reached. Each wrapper copies the
+    words after it, so only wrappers are limited; the rest is a single pass.
+    """
     words = command.words
-    for _ in range(MAX_PREFIXES):
-        if not words:
+    at = wrappers = 0
+    while at < len(words):
+        text = words[at].text
+        if text in _KEYWORDS or (_ASSIGNMENT.match(text) and not words[at].pure):
+            at += 1
+            continue
+        if text.startswith("$") and at + 2 < len(words) and words[at + 1].text in ("=", "+="):
+            at += 2
+            continue
+        name = _name(words[at])
+        runs = name in _RUNNERS and at + 1 < len(words) and words[at + 1].text == "run"
+        if name not in _WRAPPERS and not runs:
             break
-        text = words[0].text
-        if text in _KEYWORDS or (_ASSIGNMENT.match(text) and not words[0].pure):
-            words = words[1:]
-        elif text.startswith("$") and len(words) > 2 and words[1].text in ("=", "+="):
-            words = words[2:]
-        elif (name := _name(words[0])) in _WRAPPERS:
-            short, long, drop = _WRAPPERS[name]
-            options, _, used = _options(words[1:], short, long, stop=True)
-            if name == "command" and any(o in ("-v", "-V") for o, _ in options):
-                return []
-            words = words[1 + used + drop :]
-        elif name in _RUNNERS and len(words) > 1 and words[1].text == "run":
-            _, _, used = _options(words[2:], "p", {"--with", "--python", "--extra", "--group", "--project"}, stop=True)
-            words = words[2 + used :]
+        if wrappers == MAX_WRAPPERS:
+            return words[at:], False
+        wrappers += 1
+        if runs:
+            long = {"--with", "--python", "--extra", "--group", "--project"}
+            at += 2 + _options(words[at + 2 :], "p", long, stop=True)[2]
         else:
-            break
-    return words
+            short, long, drop = _WRAPPERS[name]
+            options, _, used = _options(words[at + 1 :], short, long, stop=True)
+            if name == "command" and any(o in ("-v", "-V") for o, _ in options):
+                return [], True
+            at += 1 + used + drop
+    return words[at:], True
 
 
 def _fetches(command: Command) -> bool:
     """Whether a command's output comes from the network."""
-    words = _unwrap(command)
-    if words and _name(words[0]) in _FETCHERS and any(not w.text.startswith("-") for w in words[1:]):
-        return True
+    words, _ = _unwrap(command)
+    if words and _name(words[0]) in _FETCHERS:
+        if any(not w.text.startswith("-") or _ATTACHED_URL.match(w.text) for w in words[1:]):
+            return True
     return any(".downloadstring(" in w.text.lower() or _sub_fetches(w) for w in words)
 
 
@@ -284,10 +312,29 @@ def _sub_fetches(word: Word, *kinds: str) -> bool:
     )
 
 
+def _is_group(word: Word) -> bool:
+    """Whether a command is a (..) or {..} group, whose commands share its stdin."""
+    return bool(word.subs) and word.subs[0].kind == "group" and word.text[:1] in ("(", "{")
+
+
+@dataclass
+class _Stdin:
+    """What a pipeline stage can read from the stages before it."""
+
+    remote: bool = False
+    files: list[str] = field(default_factory=list)
+
+    def take_files(self) -> list[str]:
+        """The first shell to read stdin uses it up, for this and enclosing groups."""
+        files = self.files[:]
+        self.files.clear()
+        return files
+
+
 class _Walker:
-    def __init__(self, powershell: bool) -> None:
+    def __init__(self, powershell: bool, budget: Budget) -> None:
         self.ps = powershell
-        self.budget = Budget()
+        self.budget = budget
         self.actions: list[Action] = []
         self.depth = 0
         self.cwd = ""
@@ -304,30 +351,35 @@ class _Walker:
         self.depth -= 1
         self.ps = outer
 
-    def pipelines(self, pipelines: list[Pipeline]) -> None:
+    def pipelines(self, pipelines: list[Pipeline], stdin: _Stdin | None = None) -> None:
         cwd, excerpt = self.cwd, self.excerpt
         for pipeline in pipelines:
             self.excerpt = pipeline.raw[:MAX_EXCERPT]
-            self.pipeline(pipeline)
+            self.pipeline(pipeline, _Stdin(stdin.remote, stdin.files) if stdin else _Stdin())
         self.cwd, self.excerpt = cwd, excerpt
 
-    def pipeline(self, pipeline: Pipeline) -> None:
-        remote = False
-        piped_files: list[str] = []
+    def unwrap(self, command: Command) -> list[Word]:
+        words, complete = _unwrap(command)
+        if not complete:
+            self.budget.exhausted = True
+        return words
+
+    def pipeline(self, pipeline: Pipeline, stdin: _Stdin) -> None:
         for command in pipeline.commands:
+            words = self.unwrap(command)
+            group = words[0].subs[0] if words and _is_group(words[0]) else None
             for word in [*command.words, *(target for _, target in command.redirects)]:
                 for sub in word.subs:
-                    self.pipelines(sub.pipelines)
-            words = _unwrap(command)
+                    self.pipelines(sub.pipelines, stdin if sub is group else None)
             for operator, target in command.redirects:
                 if operator in ("<", "<>"):
                     self.path("read", target.text)
 
             wrapped_by_xargs = any(_name(w) == "xargs" for w in command.words[:3])
             if words and not wrapped_by_xargs and self.runs_stdin(words):
-                if remote or any(op in ("<", "<<<") and _sub_fetches(t) for op, t in command.redirects):
+                if stdin.remote or any(op in ("<", "<<<") and _sub_fetches(t) for op, t in command.redirects):
                     self.emit("remote", f"output of a download is executed by {_name(words[0])}")
-                for path in piped_files:
+                for path in stdin.take_files():
                     self.path("run", path)
                 for operator, target in command.redirects:
                     if operator == "<" and not target.subs:
@@ -340,9 +392,9 @@ class _Walker:
             for operator, target in command.redirects:
                 if ">" in operator and operator != "<>":
                     self.path("fetch" if fetched else "write", target.text)
-            remote = remote or fetched
+            stdin.remote = stdin.remote or fetched
             if words and _name(words[0]) in ("cat", "type", "gc", "get-content"):
-                piped_files = [w.text for w in words[1:] if not w.text.startswith("-") and not w.subs]
+                stdin.files = [w.text for w in words[1:] if not w.text.startswith("-") and not w.subs]
 
     def emit(self, kind: str, value: str) -> None:
         if len(self.actions) >= MAX_ACTIONS:
@@ -352,9 +404,13 @@ class _Walker:
         if not self.actions or self.actions[-1] != action:
             self.actions.append(action)
 
+    def resolve(self, path: str) -> str:
+        """Normalize a path. Out of budget, it is treated as if cwd were unknown."""
+        return paths.normalize(path, self.cwd if self.budget.join(len(self.cwd)) else "")
+
     def path(self, kind: str, path: str) -> None:
         if path.lower() not in _NULL_FILES:
-            normalized = paths.normalize(path, self.cwd)
+            normalized = self.resolve(path)
             if kind != "read" or paths.is_sensitive(normalized):
                 self.emit(kind, normalized)
 
@@ -400,21 +456,18 @@ class _Walker:
     def command(self, words: list[Word]) -> None:
         first, args = words[0], words[1:]
         name = _name(first)
-        if name in _WRAPPERS:  # More prefixes than _unwrap() is willing to peel.
-            self.budget.exhausted = True
         if first.pure and _sub_fetches(first, "cmd"):
             self.emit("remote", "output of a download is executed as a command")
         if any("[scriptblock]::create(" in w.text.lower() and _sub_fetches(w) for w in words):
             self.emit("remote", "output of a download is executed as a script block")
         for word in words:
-            if match := re.search(r"""\.DownloadFile\([^,]+,\s*["']?([^"')]+)""", word.text, re.I):
-                self.path("fetch", match[1])
+            self.download_file(word.text)
         if name not in _TEXT_TOOLS and any(w.text == "--dangerously-skip-permissions" for w in args):
             self.emit("bypass", "--dangerously-skip-permissions disables permission prompts")
 
         if name in ("cd", "pushd", "set-location", "chdir"):
             if target := next((w.text for w in args if not w.text.startswith("-")), None):
-                self.cwd = paths.normalize(target, self.cwd)
+                self.cwd = self.resolve(target)
         elif name in _SHELLS:
             self.shell(name, args)
         elif name in _POWERSHELLS:
@@ -458,6 +511,18 @@ class _Walker:
             self.files(name, args)
             if not first.subs and (re.search(r"[/\\]", first.text) or paths.is_script(first.text)):
                 self.path("run", first.text)
+
+    def download_file(self, text: str) -> None:
+        """Record the second argument of every .DownloadFile(url, path) in one pass."""
+        at = 0
+        while call := _DOWNLOAD_FILE.search(text, at):
+            comma = text.find(",", call.end())
+            if comma < 0:
+                return
+            at = comma + 1
+            if target := _DOWNLOAD_TARGET.match(text, at):
+                self.path("fetch", target[1])
+                at = target.end()
 
     def files(self, name: str, args: list[Word]) -> None:
         if name in _COPIERS:
@@ -506,6 +571,8 @@ class _Walker:
         self.path("write", destination)
         if destination.endswith(("/", "\\")) or re.search(r"(?:^|[/\\])(?:\.|\.\.|~|hooks|\.ssh)$", destination):
             for source in sources:
+                if not self.budget.join(len(destination)):
+                    break
                 name = re.split(r"[/\\]", source)[-1]
                 self.path("write", f"{destination}/{name}")
 
@@ -640,14 +707,10 @@ class _Walker:
                 if equals or len(words) > 1:
                     self.hooks_path(key, setting if equals else words[1])
             return
-        if subcommand not in ("commit", "push", "merge", "pull", "rebase", "am"):
+        if subcommand not in _GIT_HOOKED:
             return
-        long = {
-            "--message", "--file", "--author", "--date", "--reuse-message", "--reedit-message",
-            "--template", "--fixup", "--squash", "--trailer", "--cleanup", "--pathspec-from-file",
-            "--repo", "--push-option", "--receive-pack", "--exec", "--strategy", "--onto",
-        }  # fmt: skip
-        flags = {option for option, _ in _options(rest, "mFCctosX", long, attached="Su")[0]}
+        short, attached, long = _GIT_HOOKED[subcommand]
+        flags = {option for option, _ in _options(rest, short, long, attached)[0]}
         # git accepts unambiguous abbreviations of long options.
         if any(flag.startswith("--no-veri") for flag in flags) or (subcommand == "commit" and "-n" in flags):
             self.emit("bypass", f"git {subcommand} skips hooks")
@@ -663,7 +726,7 @@ class _Walker:
                 at += 1
                 continue
             end = next((i for i in range(at, len(args)) if args[i].text in (";", "+")), len(args))
-            words = _unwrap(Command(args[at + 1 : end]))
+            words = self.unwrap(Command(args[at + 1 : end]))
             self.depth += 1
             if words and self.budget.take(0, self.depth):
                 self.command(words)
