@@ -29,7 +29,7 @@ harmless command it must not catch.
 ## Required local verification
 
 ```sh
-uv venv .venv
+uv venv --python 3.11 .venv    # the oldest supported version
 uv pip install -e ".[test]"
 uv run --no-sync pytest -v
 uv run --no-sync agenttrail tests/fixtures/malicious          # exit 3

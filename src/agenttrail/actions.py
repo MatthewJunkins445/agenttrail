@@ -506,7 +506,8 @@ class _Walker:
         self.path("write", destination)
         if destination.endswith(("/", "\\")) or re.search(r"(?:^|[/\\])(?:\.|\.\.|~|hooks|\.ssh)$", destination):
             for source in sources:
-                self.path("write", f"{destination}/{re.split(r'[/\\]', source)[-1]}")
+                name = re.split(r"[/\\]", source)[-1]
+                self.path("write", f"{destination}/{name}")
 
     def shell(self, name: str, args: list[Word]) -> None:
         options, rest, _ = _options(args, "oO", {"--rcfile", "--init-file"}, stop=True)
