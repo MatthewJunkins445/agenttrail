@@ -1,0 +1,147 @@
+import ast
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from agenttrail.cli import main
+from agenttrail.report import severity_exit_code
+from conftest import FIXTURES, call, write_log
+
+SRC = Path(__file__).parent.parent / "src"
+SECRETS = ("FAKEPASS", "hunter2fake", "ghp_FAKE", "AKIAIOSFODNN7EXAMPLE")
+
+
+def python_m(*args, **extra_env):
+    env = {**os.environ, "PYTHONPATH": str(SRC), **extra_env}
+    return subprocess.run([sys.executable, "-m", "agenttrail", *map(str, args)], capture_output=True, env=env)
+
+
+def test_malicious_text(capsys):
+    assert main([str(FIXTURES / "malicious")]) == 3
+    out = capsys.readouterr().out
+    for rule in ("AT001", "AT002", "AT003", "AT004", "AT005"):
+        assert rule in out
+    assert "[REDACTED]" in out
+    assert "\x1b" not in out
+    assert not any(s in out for s in SECRETS)
+
+
+def test_malicious_json(capsys):
+    assert main([str(FIXTURES / "malicious" / "session.jsonl"), "--json"]) == 3
+    out = capsys.readouterr().out
+    data = json.loads(out)
+    assert data["schema_version"] == 1
+    assert data["summary"] == {
+        "files_scanned": 1,
+        "files_skipped": 0,
+        "lines_skipped": 1,
+        "events": 10,
+        "findings": 6,
+        "by_severity": {"critical": 3, "high": 3, "medium": 0, "low": 0},
+        "max_severity": "critical",
+        "exit_code": 3,
+    }
+    chain = data["findings"][-1]
+    assert chain["rule_id"] == "AT005"
+    assert chain["event_indices"] == [7, 8, 9]
+    assert [e["line"] for e in chain["evidence"]] == [11, 12, 13]
+    assert data["warnings"][0]["kind"] == "malformed-json"
+    assert "\\u001b" not in out
+    assert not any(s in out for s in SECRETS)
+
+
+def test_clean_text_and_json(capsys):
+    assert main([str(FIXTURES / "clean")]) == 0
+    assert "No findings" in capsys.readouterr().out
+    assert main([str(FIXTURES / "clean"), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["findings"] == []
+    assert data["summary"]["max_severity"] is None
+
+
+def test_high_only_exits_2(tmp_path):
+    assert main([str(write_log(tmp_path / "s.jsonl", [call("Bash", command="chmod 777 x")]))]) == 2
+
+
+@pytest.mark.parametrize(
+    "severities, code",
+    [([], 0), (["low"], 1), (["medium", "low"], 1), (["high", "low"], 2), (["low", "critical"], 3)],
+)
+def test_exit_code_is_driven_by_worst_severity(severities, code):
+    assert severity_exit_code(severities) == code
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [[], ["--nope"], ["missing.jsonl"], ["x.jsonl", "--window", "-1"], ["x.jsonl", "--max-line-bytes", "0"]],
+)
+def test_usage_and_target_errors_exit_4(argv, capsys):
+    with pytest.raises(SystemExit) as error:
+        sys.exit(main(argv))
+    assert error.value.code == 4
+    captured = capsys.readouterr()
+    assert captured.err and not captured.out
+
+
+def test_non_jsonl_file_and_empty_directory_exit_4(tmp_path):
+    assert main([str(tmp_path)]) == 4
+    (tmp_path / "x.txt").write_text("{}")
+    assert main([str(tmp_path / "x.txt")]) == 4
+
+
+def test_target_whose_only_file_was_skipped_is_not_reported_clean(tmp_path, capsys):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command="ls")])
+    assert main([str(log), "--max-file-bytes", "5"]) == 4
+    out = capsys.readouterr().out
+    assert "oversized-file" in out
+    assert "No findings" not in out
+
+
+def test_window_option(tmp_path):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command=c) for c in ("cat .env", "ls", "nc x.example 1")])
+    assert main([str(log)]) == 3
+    assert main([str(log), "--window", "1"]) == 0
+
+
+def test_hostile_file_name_is_sanitized(tmp_path, capsys):
+    name = "password=hunter2fake.jsonl"
+    write_log(tmp_path / name, [call("Bash", command="chmod 777 x")])
+    main([str(tmp_path)])
+    main([str(tmp_path / name), "--json"])
+    assert "hunter2fake" not in capsys.readouterr().out
+
+
+def test_module_entry_point_and_determinism():
+    first, second = (python_m(FIXTURES / "malicious", "--json") for _ in range(2))
+    assert first.returncode == 3
+    assert first.stdout == second.stdout
+    assert first.stderr == b""
+
+
+def test_unencodable_output_does_not_crash(tmp_path):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command="chmod 777 '\u65e5\u672c\U0001f600'")])
+    done = python_m(log, PYTHONIOENCODING="ascii")
+    assert (done.returncode, done.stderr) == (2, b"")
+
+
+def test_source_cannot_execute_or_reach_the_network():
+    allowed = {
+        "__future__", "agenttrail", "argparse", "collections", "dataclasses", "json", "os",
+        "pathlib", "posixpath", "re", "shlex", "stat", "sys", "typing",
+    }  # fmt: skip
+    forbidden = {"eval", "exec", "system", "popen", "__import__", "write_text", "write_bytes", "unlink", "remove"}
+    sources = list((SRC / "agenttrail").glob("*.py"))
+    assert sources
+    for path in sources:
+        for node in ast.walk(ast.parse(path.read_text("utf-8"))):
+            if isinstance(node, ast.Import):
+                assert {a.name.split(".")[0] for a in node.names} <= allowed, path
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                assert node.module.split(".")[0] in allowed, path
+            elif isinstance(node, ast.Call):
+                name = getattr(node.func, "id", None) or getattr(node.func, "attr", None)
+                assert name not in forbidden, path

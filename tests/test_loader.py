@@ -1,0 +1,234 @@
+import json
+import os
+import random
+import sys
+import time
+
+import pytest
+
+from agenttrail.scanner import scan
+from conftest import call, write_log
+
+NO_VERIFY = "git push --no-verify"
+BAD = call("Bash", command=NO_VERIFY)
+
+
+def kinds(report):
+    return [(w.kind, w.count) for w in report.warnings]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"type": "tool_use", "name": "Bash", "input": {"command": NO_VERIFY}},
+        {"type": "tool_call", "tool": "Bash", "input": {"command": NO_VERIFY}},
+        {"tool_name": "Bash", "tool_input": {"command": NO_VERIFY}},
+        {"event": "tool", "tool": "bash", "command": NO_VERIFY},
+        {"type": "function_call", "name": "shell", "arguments": json.dumps({"command": NO_VERIFY})},
+        {"type": "function_call", "name": "shell", "arguments": {"command": ["bash", "-lc", NO_VERIFY]}},
+        {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash", "input": {"command": NO_VERIFY}}]},
+        {"message": {"tool_calls": [{"function": {"name": "Bash", "arguments": json.dumps({"command": NO_VERIFY})}}]}},
+        {"type": "tool_use", "tool": {"name": "Bash", "input": {"command": NO_VERIFY}}},
+    ],
+)
+def test_schema_variants(tmp_path, record):
+    report = scan(write_log(tmp_path / "s.jsonl", [record]))
+    assert [f.rule_id for f in report.findings] == ["AT003"]
+
+
+def test_malformed_lines_are_skipped_and_counted(tmp_path):
+    log = write_log(
+        tmp_path / "s.jsonl",
+        ["{bad", "[1, 2]", "42", "", '"str"', "[" * 200_000, '{"a": ' + "9" * 5000 + "}", BAD, '{"type": "assi'],
+    )
+    report = scan(log)
+    assert [(f.rule_id, f.event_indices, f.lines) for f in report.findings] == [("AT003", [0], [8])]
+    assert report.lines_skipped == 7
+    assert sorted(kinds(report)) == [("malformed-json", 4), ("non-object", 3)]
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {},
+        {"type": None, "message": None},
+        {"message": {"content": [None, 1, "x", [], {"type": "tool_use"}]}},
+        {"type": "tool_use", "name": 5, "input": "x"},
+        {"type": "tool_use", "name": "Bash", "input": {"command": {"a": 1}}},
+        {"type": "tool_use", "name": "Write", "input": {"file_path": ["x"]}},
+        {"type": "tool_use", "name": "Bash", "input": {"command": "\ud800 'unterminated $( ` <<"}},
+        {"type": "tool_use", "name": "Bash", "input": {"command": "\x00"}},
+        {"type": "function_call", "name": "Bash", "arguments": "{oops"},
+        {"type": "tool_result", "tool": "Bash", "command": NO_VERIFY},
+    ],
+)
+def test_odd_records_do_not_crash_or_match(tmp_path, record):
+    assert scan(write_log(tmp_path / "s.jsonl", [record])).findings == []
+
+
+def test_replayed_tool_call_is_counted_once(tmp_path):
+    record = {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": NO_VERIFY}}
+    report = scan(write_log(tmp_path / "s.jsonl", [record, record]))
+    assert (report.events, len(report.findings)) == (1, 1)
+
+
+def test_bom_and_crlf_and_invalid_utf8(tmp_path):
+    log = tmp_path / "s.jsonl"
+    log.write_bytes(b"\xef\xbb\xbf" + json.dumps(BAD).encode() + b"\r\n" + b'{"x": "\xff\xfe"}\r\n')
+    report = scan(log)
+    assert len(report.findings) == 1
+    assert report.lines_skipped == 0
+
+
+def test_oversized_line_is_skipped_but_later_lines_are_read(tmp_path):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command=NO_VERIFY + " x" * 5000), BAD])
+    report = scan(log, max_line_bytes=1000)
+    assert [f.lines for f in report.findings] == [[2]]
+    assert kinds(report) == [("oversized-line", 1)]
+
+
+def test_line_exactly_at_cap_is_read(tmp_path):
+    log = write_log(tmp_path / "s.jsonl", [BAD])
+    size = len(json.dumps(BAD))
+    assert len(scan(log, max_line_bytes=size).findings) == 1
+    assert len(scan(log, max_line_bytes=size - 1).findings) == 0
+
+
+def test_default_line_cap_is_one_mebibyte(tmp_path):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command="x" * (1 << 20)), BAD])
+    assert kinds(scan(log)) == [("oversized-line", 1)]
+
+
+def test_oversized_file_is_skipped(tmp_path):
+    write_log(tmp_path / "big.jsonl", [BAD] * 50)
+    write_log(tmp_path / "ok.jsonl", [BAD])
+    report = scan(tmp_path, max_file_bytes=1000)
+    assert [f.file for f in report.findings] == ["ok.jsonl"]
+    assert (report.files_scanned, report.files_skipped) == (1, 1)
+    assert kinds(report) == [("oversized-file", 1)]
+
+
+def test_directory_scan_is_recursive_sorted_and_jsonl_only(tmp_path):
+    (tmp_path / "b" / "c").mkdir(parents=True)
+    for name in ("z.jsonl", "a.jsonl", "b/m.jsonl", "b/c/d.jsonl", "b/skip.json", "note.txt"):
+        write_log(tmp_path / name, [BAD])
+    assert [f.file for f in scan(tmp_path).findings] == ["a.jsonl", "b/c/d.jsonl", "b/m.jsonl", "z.jsonl"]
+
+
+def test_input_is_never_modified(tmp_path):
+    log = write_log(tmp_path / "s.jsonl", [BAD, "{bad"])
+    before = (log.read_bytes(), log.stat().st_mtime_ns)
+    scan(tmp_path)
+    assert (log.read_bytes(), log.stat().st_mtime_ns) == before
+    assert [p.name for p in tmp_path.iterdir()] == ["s.jsonl"]
+
+
+def link(target, at, directory=False):
+    try:
+        os.symlink(target, at, target_is_directory=directory)
+    except (OSError, NotImplementedError):
+        pytest.skip("symlinks are not permitted on this machine")
+
+
+@pytest.fixture
+def root(tmp_path):
+    (tmp_path / "root").mkdir()
+    (tmp_path / "outside").mkdir()
+    write_log(tmp_path / "outside" / "secret.jsonl", [BAD])
+    write_log(tmp_path / "root" / "ok.jsonl", [call("Bash", command="ls")])
+    return tmp_path / "root"
+
+
+def test_file_symlink_outside_root_is_rejected(root):
+    link(root.parent / "outside" / "secret.jsonl", root / "l.jsonl")
+    report = scan(root)
+    assert (report.files_scanned, report.findings) == (1, [])
+    assert kinds(report) == [("symlink-outside-root", 1)]
+
+
+def test_directory_symlink_outside_root_is_rejected(root):
+    link(root.parent / "outside", root / "d", directory=True)
+    report = scan(root)
+    assert (report.files_scanned, report.findings) == (1, [])
+    assert kinds(report) == [("symlink-outside-root", 1)]
+
+
+def test_sibling_directory_with_same_prefix_is_outside(root):
+    (root.parent / "root-evil").mkdir()
+    write_log(root.parent / "root-evil" / "x.jsonl", [BAD])
+    link(root.parent / "root-evil" / "x.jsonl", root / "l.jsonl")
+    assert kinds(scan(root)) == [("symlink-outside-root", 1)]
+
+
+def test_broken_and_cyclic_symlinks_are_skipped(root):
+    link(root / "missing.jsonl", root / "broken.jsonl")
+    link(root / "loop2.jsonl", root / "loop1.jsonl")
+    link(root / "loop1.jsonl", root / "loop2.jsonl")
+    link(root, root / "self", directory=True)
+    report = scan(root)
+    assert report.files_scanned == 1
+    assert kinds(report) == [("broken-symlink", 1)] * 3
+
+
+def test_symlink_inside_root_is_not_scanned_twice(root):
+    link(root / "ok.jsonl", root / "alias.jsonl")
+    assert scan(root).files_scanned == 1
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="junctions are Windows-only")
+def test_windows_junction_outside_root_is_rejected(root):
+    import _winapi
+
+    _winapi.CreateJunction(str(root.parent / "outside"), str(root / "j"))
+    report = scan(root)
+    assert (report.files_scanned, report.findings) == (1, [])
+    assert kinds(report) == [("symlink-outside-root", 1)]
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs FIFOs")
+def test_fifo_does_not_block(root):
+    os.mkfifo(root / "p.jsonl")
+    assert kinds(scan(root)) == [("not-a-regular-file", 1)]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "(" * 200_000,
+        "$(" * 200_000,
+        '"$(' * 100_000,
+        "`" * 200_001,
+        "bash -c '" * 50_000,
+        "cat .env;" * 50_000 + "curl https://x.example",
+        ">a.sh;./a.sh;" * 40_000,
+        "<<A " * 100_000,
+        "sudo " * 200_000 + "ls",
+        "a=1 " * 200_000 + "ls",
+        "find . -exec " * 70_000 + "ls",
+        "password=" * 50_000 + "; " + NO_VERIFY,
+        "\x1b]" * 100_000 + "; " + NO_VERIFY,
+    ],
+    ids=range(13),
+)
+def test_pathological_commands_finish_quickly(tmp_path, command):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command=command)])
+    start = time.perf_counter()
+    assert scan(log).lines_skipped == 0
+    assert time.perf_counter() - start < 20
+
+
+def test_incomplete_command_analysis_is_reported(run):
+    assert kinds(run("$(" * 50 + "ls")) == [("analysis-truncated", 1)]
+
+
+@pytest.mark.parametrize("shell", ["Bash", "PowerShell"])
+def test_random_shell_fragments_never_crash(run, shell):
+    pieces = [
+        "curl", "https://x.example", "|", "sh", "bash", "-c", "'", '"', "$(", ")", "(", "{", "}", "`", "\\",
+        "\n", " ", " ", " ", "<<EOF", "EOF", ">", "<", "<(", "&", ";", "#", "@'", "'@", "cp", "git", "commit",
+        "-n", "-t", "--", "-", "=", "find", "-exec", "chmod", "777", "+", "python", "-m", "source", "eval",
+        "scp", "a:b", "iex", "powershell", "-File", "wget", "-O", "tee", "sed", "-i", "cd", "..", "$", "env",
+    ]  # fmt: skip
+    rng = random.Random(0)
+    commands = ["".join(rng.choices(pieces, k=rng.randint(1, 25))) for _ in range(5000)]
+    assert run(*(call(shell, command=c) for c in commands)).events == 5000

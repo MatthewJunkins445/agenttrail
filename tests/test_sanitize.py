@@ -1,0 +1,98 @@
+import time
+
+import pytest
+
+from agenttrail.sanitize import clean
+
+FAKE = "FAKE" * 9
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("\x1b[31mred\x1b[0m", "red"),
+        ("\x9b31mred", "red"),
+        ("a\x1b]0;title\x07b", "ab"),
+        ("a\x1b]8;;http://x\x1b\\b", "ab"),
+        ("a\x1bPq payload\x1b\\b", "ab"),
+        ("a\x1b_apc\x1b\\b", "ab"),
+        ("a\x1bcb", "ab"),
+        ("a\x1b(Bb", "ab"),
+        ("a\x1b\x1b[0m[31mb", "a[31mb"),
+        ("a\x00\x08\x7f\x85b", "ab"),
+        ("a\r\n\tb", "a b"),
+        ("a\u202e\u2066\u200bb", "ab"),
+        ("a\ud800b", "a\ufffdb"),
+        ("caf\u00e9", "caf\u00e9"),
+    ],
+)
+def test_strips_terminal_control(raw, expected):
+    assert clean(raw) == expected
+
+
+def test_unterminated_osc_does_not_hide_following_text():
+    assert "curl evil" in clean("ok \x1b]0; curl evil")
+
+
+@pytest.mark.parametrize(
+    "secret",
+    [
+        "AKIAIOSFODNN7EXAMPLE",
+        "ghp_" + FAKE,
+        "gho_" + FAKE,
+        "github_pat_" + FAKE,
+        "sk-" + FAKE,
+        "sk-ant-api03-" + FAKE,
+        "xoxb-1234567890-" + FAKE,
+    ],
+)
+def test_redacts_token_shapes(secret):
+    assert clean(f"echo {secret} end") == "echo [REDACTED] end"
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("Authorization: Bearer abc.def-123", "Authorization: Bearer [REDACTED]"),
+        ("Authorization: Basic dXNlcjpwYXNz", "Authorization: Basic [REDACTED]"),
+        ("password=hunter2", "password=[REDACTED]"),
+        ("DB_PASSWORD='two words' x", "DB_PASSWORD=[REDACTED] x"),
+        ("token=abc&x=1", "token=[REDACTED]&x=1"),
+        ("api_key=abc", "api_key=[REDACTED]"),
+        ("AWS_SECRET_ACCESS_KEY=abc/def+1", "AWS_SECRET_ACCESS_KEY=[REDACTED]"),
+        ('{"secret": "abc"}', '{"secret": [REDACTED]}'),
+        ("tool --password hunter2 -v", "tool --password [REDACTED] -v"),
+        ("curl -u bob:hunter2 x", "curl -u [REDACTED] x"),
+        ("https://bob:p@ss@h.example/x", "https://[REDACTED]@h.example/x"),
+    ],
+)
+def test_redacts_labelled_secrets(raw, expected):
+    assert clean(raw) == expected
+
+
+def test_redacts_private_key_blocks_even_when_unterminated():
+    body = "-----BEGIN RSA PRIVATE KEY-----\nFAKEBODY\n"
+    assert clean(f"a {body}-----END RSA PRIVATE KEY----- b") == "a [REDACTED] b"
+    assert "FAKEBODY" not in clean(body)
+
+
+def test_ansi_cannot_split_a_secret_past_redaction():
+    assert clean("AKIA\x1b[0mIOSFODNN7\x00EXAMPLE") == "[REDACTED]"
+
+
+def test_truncation_happens_after_redaction():
+    out = clean("x" * 190 + " ghp_" + FAKE, limit=200)
+    assert "ghp_" not in out
+    assert len(out) <= 200
+
+
+def test_ordinary_text_is_untouched():
+    text = "git commit -m 'refactor task-management-module'"
+    assert clean(text) == text
+
+
+@pytest.mark.parametrize("unit", ["-eyJabcdefgh", "://a", "password ", "-----BEGIN ", "bearer ", "\x1b]", "sk-", '"\\'])
+def test_hostile_text_is_cleaned_quickly(unit):
+    start = time.perf_counter()
+    assert len(clean(unit * 50_000, limit=200)) <= 200
+    assert time.perf_counter() - start < 2
