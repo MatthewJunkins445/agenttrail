@@ -29,13 +29,26 @@ _GAP = r"(?:\s|[\\`](?=\s))"
 # a dict or hashtable entry, or a ("Authorization", "...") argument pair. A known
 # scheme name stays readable. After any other text the whole value is dropped,
 # because its first word may itself be the secret.
-_AUTH_PARAM = r"""[\w-]+=(?:[\\`]*"[^"\\`]*+[\\`]*"|[^\s,"'\\`]*+)"""
+_AUTH_NEXT = r"""(?!authorization[\\`]*+(?:["']?\s*+[:=]|["']\s*+,))"""  # Never swallow another header's label.
+_AUTH_PARAM = rf"""[\w-]+=(?:[\\`]*"[^"\\`]*+[\\`]*"|(?:{_AUTH_NEXT}[^\s,"'\\`])*+)"""
+_AUTH_WORD = rf"""(?:{_AUTH_NEXT}[^\s"'\\`])"""
+_AUTH_REST = r"""(?:[^"'\\`\r\n]|[\\`](?=[ \t]))++"""
+_AUTH_SPACE = r"(?:[ \t]|[\\`](?=[ \t]))++"
+_AUTH_LIST = rf"(?:(?<=,){_AUTH_SPACE}{_AUTH_WORD}++)*+"  # The rest of "a=b, c=d".
+# "Authorization:one two" outside quotes: "two" is either the credential of an
+# unknown scheme or the next argument. It is dropped unless it is clearly not a
+# credential: an option, a URL, an operator or a very short word.
+_AUTH_BARE = (
+    rf"{_AUTH_WORD}++(?:{_AUTH_SPACE}(?!-|[\w+.-]{{1,20}}://|[|&;<>()]|\[REDACTED){_AUTH_WORD}{{4,}}+)?+{_AUTH_LIST}"
+)
 _AUTHORIZATION = (
-    r"""(?i)(authorization(?:[\\`]*["']?\s*+[:=]>?|[\\`]*["']\s*+,)\s*+[\\`]*["']?)"""
-    r"(?:((?:digest|oauth|hawk|signature|aws4-[\w-]+)\s++)"
+    # The group "open" marks a header inside quotes, which runs to the closing one.
+    r"""(?i)((?:(?P<open>["'][\w-]{0,40}?)authorization\s*+[:=]>?"""
+    r"""|authorization(?:[\\`]*["']?\s*+[:=]>?|[\\`]*["']\s*+,))[\s\\`]*+["']?)"""
+    rf"(?:((?:digest|oauth|hawk|signature|aws4-[\w-]+){_GAP}++)"
     rf"{_AUTH_PARAM}(?:[,\s]++{_AUTH_PARAM})*+"
-    r"|((?:basic|bearer|token|api-?key|key|jwt|negotiate|ntlm)\s++)[^\s\"'\\`]++"
-    r"""|(?<=[\s"'])[^"'\\`\r\n]++|[^\s"'\\`]++)"""
+    rf"|((?:basic|bearer|token|api-?key|key|jwt|negotiate|ntlm){_GAP}++){_AUTH_WORD}++{_AUTH_LIST}"
+    rf"|(?(open){_AUTH_REST}|(?:(?<=[\s\"']){_AUTH_REST}|{_AUTH_BARE})))"
 )
 
 _SECRETS: list[tuple[re.Pattern[str], str]] = [
@@ -80,7 +93,7 @@ _SECRETS: list[tuple[re.Pattern[str], str]] = [
         rf"\1{REDACTED}",
     ),
     # Last, so that it cannot consume the label another pattern relies on.
-    (re.compile(_AUTHORIZATION), rf"\1\2\3{REDACTED}"),
+    (re.compile(_AUTHORIZATION), rf"\1\3\4{REDACTED}"),
 ]
 
 

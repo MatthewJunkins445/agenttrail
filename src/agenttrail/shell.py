@@ -67,6 +67,8 @@ class Command:
     words: list[Word] = field(default_factory=list)
     redirects: list[tuple[str, Word]] = field(default_factory=list)
     heredocs: list[str] = field(default_factory=list)
+    # The last redirect of standard input, as (operator, target or delimiter).
+    stdin: tuple[str, Word] | None = None
 
 
 @dataclass
@@ -95,6 +97,7 @@ class _Parser:
         self.subs: list[Sub] = []
         self.in_word = False
         self.redirect: str | None = None
+        self.redirects_stdin = False
         self.heredocs: list[tuple[Command, str, bool]] = []
         self.last_brace = text.rfind("}")
 
@@ -114,6 +117,8 @@ class _Parser:
             return
         word = Word("".join(self.pieces), self.subs, len(self.subs) == 1 == len(self.pieces))
         self.pieces, self.subs, self.in_word = [], [], False
+        if self.redirect is not None and self.redirects_stdin:
+            self.command.stdin = (self.redirect, word)
         if self.redirect is None:
             self.command.words.append(word)
         elif self.redirect in ("<<", "<<-"):
@@ -267,11 +272,16 @@ class _Parser:
         match = _REDIRECT.match(self.text, i)
         assert match is not None
         operator, end = match[0], match.end()
+        stream_name = ""
         # "2>" and PowerShell's "*>" prefix the operator with a stream name.
         if self.in_word and not self.subs and re.fullmatch(r"\d|\*", "".join(self.pieces)):
+            stream_name = "".join(self.pieces)
             self.pieces, self.in_word = [], False
         self.end_word()
+        self.redirects_stdin = operator[0] == "<" and stream_name in ("", "0")
         if operator in (">&", "<&") and (stream := re.compile(r"\d+-?|-").match(self.text, end)):
+            if self.redirects_stdin:
+                self.command.stdin = None  # Unknown: it may restore the original.
             return stream.end()
         self.redirect = ">" if operator == ">&" else operator
         return end

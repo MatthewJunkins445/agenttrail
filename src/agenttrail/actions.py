@@ -11,7 +11,7 @@ from typing import Any
 
 from agenttrail import paths
 from agenttrail.loader import Event
-from agenttrail.shell import Budget, Command, Pipeline, Word, parse
+from agenttrail.shell import Budget, Command, Pipeline, Sub, Word, parse
 
 MAX_ACTIONS = 1000
 MAX_EXCERPT = 16 << 10
@@ -125,6 +125,10 @@ _READERS = {
     "get-content", "gc", "type",
 }  # fmt: skip
 _PATTERN_READERS = {"grep", "egrep", "fgrep", "rg", "awk", "gawk", "sed", "jq", "select-string", "sls"}
+# Commands that ignore standard input, so they pass nothing on from it.
+_PRODUCERS = {"echo", "printf", "write-output", "write-host", "ls", "date", "pwd", "seq", "yes", "true", "false"}
+_CATS = {"cat", "type", "gc", "get-content"}
+_STDIN_ALIAS = re.compile(r"//?(?:dev/(?:stdin|fd/.*)|proc/.*)")
 _COPIERS = {"cp", "mv", "install", "ln", "copy-item", "move-item", "copy", "move"}
 _PS_WRITERS = {"set-content", "add-content", "out-file", "tee-object", "new-item", "sc", "ac", "ni"}
 _PS_SWITCHES = {
@@ -339,6 +343,7 @@ class _Walker:
         self.depth = 0
         self.cwd = ""
         self.excerpt = ""
+        self.written: set[str] = set()  # Files this tool call has filled so far.
 
     # -- traversal ------------------------------------------------------------
 
@@ -367,19 +372,26 @@ class _Walker:
     def pipeline(self, pipeline: Pipeline, stdin: _Stdin) -> None:
         for command in pipeline.commands:
             words = self.unwrap(command)
+            piped = stdin.remote or bool(stdin.files)
+            passes_on = not piped or self.passes_stdin(command, words)
             group = words[0].subs[0] if words and _is_group(words[0]) else None
+            received = stdin
+            if (piped or group) and self.replaces_stdin(command):
+                received = _Stdin()
+                if group and command.stdin and command.stdin[0] == "<" and not command.stdin[1].subs:
+                    received.files.append(command.stdin[1].text)
             for word in [*command.words, *(target for _, target in command.redirects)]:
                 for sub in word.subs:
-                    self.pipelines(sub.pipelines, stdin if sub is group else None)
+                    self.pipelines(sub.pipelines, received if sub is group else None)
             for operator, target in command.redirects:
                 if operator in ("<", "<>"):
                     self.path("read", target.text)
 
             wrapped_by_xargs = any(_name(w) == "xargs" for w in command.words[:3])
             if words and not wrapped_by_xargs and self.runs_stdin(words):
-                if stdin.remote or any(op in ("<", "<<<") and _sub_fetches(t) for op, t in command.redirects):
+                if received.remote or any(op in ("<", "<<<") and _sub_fetches(t) for op, t in command.redirects):
                     self.emit("remote", f"output of a download is executed by {_name(words[0])}")
-                for path in stdin.take_files():
+                for path in received.take_files():
                     self.path("run", path)
                 for operator, target in command.redirects:
                     if operator == "<" and not target.subs:
@@ -392,11 +404,55 @@ class _Walker:
             for operator, target in command.redirects:
                 if ">" in operator and operator != "<>":
                     self.path("fetch" if fetched else "write", target.text)
-            stdin.remote = stdin.remote or fetched
-            if words and _name(words[0]) in ("cat", "type", "gc", "get-content"):
+            stdin.remote = fetched or (stdin.remote and passes_on)
+            if words and _name(words[0]) in _CATS:
                 stdin.files = [w.text for w in words[1:] if not w.text.startswith("-") and not w.subs]
+            elif not passes_on and not group:  # A group may name the same files itself.
+                stdin.files = []
+
+    # Both checks below answer "it reads the pipe" when unsure: a wrong "no"
+    # would hide a download that is executed.
+
+    def replaces_stdin(self, command: Command) -> bool:
+        """Whether a redirect surely feeds a command something other than the pipe."""
+        if command.stdin is None:
+            return False
+        operator, target = command.stdin
+        if any(self.sub_reads_stdin(sub) for sub in target.subs):
+            return False
+        if operator in ("<<", "<<-"):
+            return not any("$(" in body or "`" in body for body in command.heredocs)
+        return operator == "<<<" or (operator in ("<", "<>") and self.is_unrelated_file(target.text))
+
+    def passes_stdin(self, command: Command, words: list[Word]) -> bool:
+        """Whether the output of a command may contain what it was piped."""
+        replaced = self.replaces_stdin(command)
+        reads = any(self.sub_reads_stdin(sub) for word in command.words for sub in word.subs)
+        if words and _is_group(words[0]):
+            return reads and (not replaced or bool(self.written))
+        # A variable may hold text that an earlier command read from the pipe.
+        if reads or not words or any("$" in word.text and not word.subs for word in words):
+            return True
+        if any(_name(word) == "xargs" for word in command.words[: len(command.words) - len(words)]):
+            return not replaced
+        name = _name(words[0])
+        files = [word.text for word in words[1:] if word.text == "-" or not word.text.startswith("-")]
+        if name in _CATS and files:
+            return not all(map(self.is_unrelated_file, files))
+        return not replaced and name not in _PRODUCERS
+
+    def sub_reads_stdin(self, sub: Sub) -> bool:
+        firsts = [pipeline.commands[0] for pipeline in sub.pipelines]
+        return any(self.passes_stdin(first, self.unwrap(first)) for first in firsts)
+
+    def is_unrelated_file(self, path: str) -> bool:
+        """Whether a file is neither the pipe itself nor written by this tool call."""
+        normalized = self.resolve(path)
+        return path != "-" and normalized not in self.written and not _STDIN_ALIAS.fullmatch(normalized)
 
     def emit(self, kind: str, value: str) -> None:
+        if kind in ("write", "fetch"):
+            self.written.add(value)
         if len(self.actions) >= MAX_ACTIONS:
             self.budget.exhausted = True
             return

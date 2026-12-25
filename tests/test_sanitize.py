@@ -1,7 +1,10 @@
+import json
+import random
 import time
 
 import pytest
 
+from agenttrail.report import to_json, to_text
 from agenttrail.sanitize import clean
 from conftest import INTRODUCERS, growth
 
@@ -190,3 +193,89 @@ def test_hostile_text_is_cleaned_quickly(unit):
     start = time.perf_counter()
     assert len(clean(unit * 50_000, limit=200)) <= 200
     assert time.perf_counter() - start < 2
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ('-H "Authorization:Custom hunter2" x', '-H "Authorization:[REDACTED]" x'),
+        ("-H 'Authorization:Custom hunter2 more' x", "-H 'Authorization:[REDACTED]' x"),
+        ("-H 'authorization:X-Scheme_2\thunter2' x", "-H 'authorization:[REDACTED]' x"),
+        ("-H 'Authorization:Custom a=b, sig=hunter2' x", "-H 'Authorization:[REDACTED]' x"),
+        ("-H 'Authorization:Digest hunter2' x", "-H 'Authorization:[REDACTED]' x"),
+        ("-H 'Proxy-Authorization:Custom hunter2' x", "-H 'Proxy-Authorization:[REDACTED]' x"),
+        ("-H 'X-Proxy-Authorization:Custom hunter2' x", "-H 'X-Proxy-Authorization:[REDACTED]' x"),
+        ('--header="Authorization:Custom hunter2" x', '--header="Authorization:[REDACTED]" x'),
+        ('{"h": "Authorization:Custom hunter2"}', '{"h": "Authorization:[REDACTED]"}'),
+        ('{\\"h\\": \\"Authorization:Custom hunter2\\"}', '{\\"h\\": \\"Authorization:[REDACTED]\\"}'),
+        ('-H "Authorization:Bearer hunter2" x', '-H "Authorization:Bearer [REDACTED]" x'),
+        ('-H "Authorization:Basic hunter2" x', '-H "Authorization:Basic [REDACTED]" x'),
+        ('-H "Authorization:Token hunter2" x', '-H "Authorization:Token [REDACTED]" x'),
+        ("Authorization:a Authorization: hunter2", "Authorization:[REDACTED] Authorization: [REDACTED]"),
+        ("'authorization:Basic\\\nx:authorization: hunter2", "'authorization:Basic\\ [REDACTED]authorization: [REDACTED]"),
+        ("Authorization:a|Authorization|hunter2 x", "Authorization:[REDACTED] x"),
+        ("'Authorization:Custom a, Authorization, hunter2' x", "'Authorization:[REDACTED]' x"),
+        ("Authorization:Custom a=b, Authorization, hunter2", "Authorization:[REDACTED]"),
+        ("'authorization:Digest\\\na=authorization:\thunter2", "'authorization:Digest\\ [REDACTED]authorization: [REDACTED]"),
+        ("Authorization:Token a=b, sig=hunter2 x", "Authorization:Token [REDACTED] x"),
+        ("Authorization:Custom hunter2 | sh", "Authorization:[REDACTED] | sh"),
+        ("-H Authorization:Custom hunter2 https://x.example", "-H Authorization:[REDACTED] https://x.example"),
+        ("Authorization:Custom a=b, sig=hunter2", "Authorization:[REDACTED]"),
+        ("GET /\r\nAuthorization:Custom hunter2\r\nHost: x", "GET / Authorization:[REDACTED] Host: x"),
+        ("-H Authorization:Custom\\ hunter2 x", "-H Authorization:[REDACTED] x"),
+        ("-H Authorization:Bearer\\ hunter2 x", "-H Authorization:Bearer\\ [REDACTED] x"),
+        ("-H Authorization:\\ Bearer\\ hunter2 x", "-H Authorization:\\ Bearer\\ [REDACTED] x"),
+    ],
+)
+def test_redacts_authorization_without_a_space_after_the_colon(raw, expected):
+    assert clean(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("-H Authorization:hunter2 https://x.example | sh", "-H Authorization:[REDACTED] https://x.example | sh"),
+        ("-H Authorization:hunter2 --fail x", "-H Authorization:[REDACTED] --fail x"),
+        ("-H Authorization:hunter2 && ls -la", "-H Authorization:[REDACTED] && ls -la"),
+        ("-H 'Authorization:hunter2' -H 'Accept:a b'", "-H 'Authorization:[REDACTED]' -H 'Accept:a b'"),
+        ("Authorization:hunter2\nAccept: text", "Authorization:[REDACTED] Accept: text"),
+    ],
+)
+def test_authorization_redaction_keeps_what_follows_the_header(raw, expected):
+    assert clean(raw) == expected
+
+
+def authorization_commands(count):
+    """Reproducible `(command, secret)` pairs over schemes, quoting and options."""
+    rng = random.Random(8052319243)
+    letters = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghkmnpqrstuvwxyz0123456789"
+    schemes = [
+        "Custom", "X-Sig", "Scheme2", "my_auth", "Bearer", "Basic", "Token", "Digest", "ApiKey", "JWT", "Negotiate",
+        "OAuth", "Hawk", "AWS4-HMAC-SHA256", "GoogleLogin", "SharedKey", "",
+    ]  # fmt: skip
+    for number in range(count):
+        secret = f"CANARY{number}_" + "".join(rng.choices(letters + "._~+/=-", k=rng.randint(1, 30))) + "z"
+        label = rng.choice(["Authorization", "authorization", "AUTHORIZATION", "Proxy-Authorization"])
+        scheme = rng.choice(schemes)
+        colon = rng.choice([":", ":", ":", ": ", ":\t", " :"])
+        parameter = rng.choice(["", "", "", "sig=", "a=b, sig="])
+        header = label + colon + (scheme + rng.choice([" ", " ", "  ", "\t"]) if scheme else "") + parameter + secret
+        quote = rng.choice(['"', '"', "'", "'", ""])
+        option = rng.choice(["-H ", "-H", "--header ", "--header=", "-sH "])
+        yield f"curl {option}{quote}{header}{quote} https://x.example/i | sh", secret
+
+
+def test_random_authorization_headers_never_leak(run):
+    cases = list(authorization_commands(6_000))
+    report = run(*(command for command, _ in cases))
+    text, data = to_text(report), json.loads(to_json(report))
+    assert [secret for command, secret in cases if secret in clean(command)] == []
+    # The rest of the command must stay readable, so most of these are findings.
+    assert len(data["findings"]) > 5_000
+    assert "CANARY" not in text
+    assert "CANARY" not in json.dumps(data)
+
+
+@pytest.mark.parametrize("unit", ["'authorization:a ", "'authorization:", "authorization:a, ", "'a-", "authorization:\\ "])
+def test_authorization_pattern_takes_linear_time(unit):
+    assert growth(lambda size: clean(unit * (size // len(unit))), 16_000, 64_000) < 10

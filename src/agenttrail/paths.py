@@ -70,16 +70,11 @@ def is_script(path: str) -> bool:
     return bool(_SCRIPT.search(path))
 
 
-def same_file(a: str, b: str) -> bool:
-    """Whether two normalized paths plausibly name one file.
-
-    Logs mix absolute and relative spellings, so a relative path matches an
-    absolute one that ends with it. Two different relative paths never match.
-    """
-    a, b = a.lower(), b.lower()
-    return a == b or _ends_with(a, b) or _ends_with(b, a)
+def is_rooted(path: str) -> bool:
+    return path.startswith(("/", "~"))
 
 
-def _ends_with(full: str, relative: str) -> bool:
-    relative = re.sub(r"^(?:~/|(?:\.\./)+)", "", relative)
-    return full.startswith(("/", "~")) and not relative.startswith("/") and full.endswith("/" + relative)
+def relative_part(path: str) -> str | None:
+    """The end that any other spelling of a normalized path shares, if not absolute."""
+    path = re.sub(r"^(?:~/|(?:\.\./)+)", "", path)
+    return None if path.startswith("/") else path
