@@ -279,3 +279,160 @@ def test_random_authorization_headers_never_leak(run):
 @pytest.mark.parametrize("unit", ["'authorization:a ", "'authorization:", "authorization:a, ", "'a-", "authorization:\\ "])
 def test_authorization_pattern_takes_linear_time(unit):
     assert growth(lambda size: clean(unit * (size // len(unit))), 16_000, 64_000) < 10
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        # Cookie options. A value without "=" is a cookie file name for curl.
+        ('curl -b "session=FAKE" x', "curl -b [REDACTED] x"),
+        ("curl -b 'session=FAKE; csrf=FAKE' x", "curl -b [REDACTED] x"),
+        ("curl -b session=FAKE x", "curl -b [REDACTED] x"),
+        ("curl -b\t  session=FAKE x", "curl -b [REDACTED] x"),
+        ("curl -b \\\n  session=FAKE x", "curl -b \\ [REDACTED] x"),
+        ("curl -b=session=FAKE x", "curl -b=[REDACTED] x"),
+        ("curl -bsession=FAKE x", "curl -b[REDACTED] x"),
+        ("curl -sSLb session=FAKE x", "curl -sSLb [REDACTED] x"),
+        ("curl.exe -b session=FAKE x", "curl.exe -b [REDACTED] x"),
+        ("curl --cookie session=FAKE x", "curl --cookie [REDACTED] x"),
+        ('curl --cookie\t"session=FAKE" x', "curl --cookie [REDACTED] x"),
+        ("curl --cookie='session=FAKE' x", "curl --cookie=[REDACTED] x"),
+        ("curl 'https://x.example/?a=1&b=2' -b session=FAKE", "curl 'https://x.example/?a=1&b=2' -b [REDACTED]"),
+        ('curl -d "a; b" -b session=FAKE', 'curl -d "a; b" -b [REDACTED]'),
+        ("curl x 2>&1 -b session=FAKE", "curl x 2>&1 -b [REDACTED]"),
+        ("echo don't; curl 'x?a&b' -b session=FAKE", "echo don't; curl 'x?a&b' -b [REDACTED]"),
+        ('bash -c "curl -b session=FAKE x" y', 'bash -c "curl -b [REDACTED] x" y'),
+        ('bash -c "curl -b \\"a=1; session=FAKE\\" x" y', 'bash -c "curl -b [REDACTED] x" y'),
+        ("bash -c \"curl -b 'a=1; session=FAKE' x\" y", 'bash -c "curl -b [REDACTED] x" y'),
+        ("bash -c 'curl -b '\\''a=1; session=FAKE'\\'' x' y", "bash -c 'curl -b [REDACTED] x' y"),
+        # Cookie headers.
+        ('curl -H "Cookie: session=FAKE" x', 'curl -H "Cookie: [REDACTED]" x'),
+        ('curl -H "Cookie:session=FAKE; csrf=FAKE" x', 'curl -H "Cookie:[REDACTED]" x'),
+        ('curl -H "Cookie: a=\\"FAKE FAKE\\"; b=FAKE" x', 'curl -H "Cookie: [REDACTED]" x'),
+        ("curl -H 'cookie:\tsession=FAKE' x", "curl -H 'cookie: [REDACTED]' x"),
+        ("curl --header='Set-Cookie:session=FAKE; Path=/' x", "curl --header='Set-Cookie:[REDACTED]' x"),
+        ("curl -H 'Set-Cookie: session=FAKE; Path=/' x", "curl -H 'Set-Cookie: [REDACTED]' x"),
+        ("curl -H Cookie:session=FAKE x", "curl -H Cookie:[REDACTED] x"),
+        ("curl -H Cookie:\\ session=FAKE x", "curl -H Cookie:\\ [REDACTED] x"),
+        ("GET /\r\nCookie: a=FAKE; b=FAKE\r\nHost: x", "GET / Cookie: [REDACTED] Host: x"),
+        ('{"Cookie": "a=FAKE; b=FAKE", "c": 1}', '{"Cookie": "[REDACTED]", "c": 1}'),
+        ('{\\"Cookie\\":\\"a=FAKE; b=FAKE\\"}', '{\\"Cookie\\":\\"[REDACTED]\\"}'),
+        ('sh -c "curl -H \\"Cookie: a=FAKE; b=FAKE\\" x"', 'sh -c "curl -H \\"Cookie: [REDACTED]\\" x"'),
+        ('@{Cookie="a=FAKE; b=FAKE"}', '@{Cookie="[REDACTED]"}'),
+        # Webhook links.
+        ("curl https://hooks.slack.com/services/T0FAKE/B0FAKE/FAKE x", "curl https://hooks.slack.com/services/[REDACTED] x"),
+        ('"https:\\/\\/hooks.slack.com\\/services\\/T0\\/B0\\/FAKE"', '"https:\\/\\/hooks.slack.com\\/services\\/[REDACTED]"'),
+        ("'https://discord.com/api/webhooks/1/FAKE-_x' y", "'https://discord.com/api/webhooks/[REDACTED]' y"),
+        ("https://discordapp.com/api/webhooks/1/FAKE?wait=true", "https://discordapp.com/api/webhooks/[REDACTED]?wait=true"),
+        ("https://ptb.discord.com/api/v10/webhooks/1/FAKE", "https://ptb.discord.com/api/v10/webhooks/[REDACTED]"),
+        # Password flags.
+        ("docker login -u me -p FAKE r.example", "docker login -u me -p [REDACTED] r.example"),
+        ("docker login -p=FAKE r.example", "docker login -p=[REDACTED] r.example"),
+        ("docker --config d login -p 'FAKE FAKE' r.example", "docker --config d login -p [REDACTED] r.example"),
+        ("docker login -p FAKE && docker run -p 8080:80 x", "docker login -p [REDACTED] && docker run -p 8080:80 x"),
+        ("mysql -pFAKE db", "mysql -p[REDACTED] db"),
+        ("mysql -u root -p'FAKE FAKE' db", "mysql -u root -p[REDACTED] db"),
+        ("mysql -u root -p FAKE", "mysql -u root -p [REDACTED]"),
+        ("mysql -u docker -pFAKE", "mysql -u docker -p[REDACTED]"),
+        ('mysql -e "a; b" -pFAKE', 'mysql -e "a; b" -p[REDACTED]'),
+        ("bash -c \"mysql -e 'a; b' -pFAKE\"", "bash -c \"mysql -e 'a; b' -p[REDACTED]\""),
+        ("bash -c 'mysql -e \"a; b\" -pFAKE'", "bash -c 'mysql -e \"a; b\" -p[REDACTED]'"),
+        ('bash -c "mysql -e \\"a; b\\" -pFAKE"', 'bash -c "mysql -e \\"a; b\\" -p[REDACTED]"'),
+        ('mysql "-pFAKE FAKE" db', 'mysql "-p[REDACTED]" db'),
+        ("mysql -pa}FAKE\\;FAKE db", "mysql -p[REDACTED] db"),
+        ("/usr/bin/mysql -pFAKE", "/usr/bin/mysql -p[REDACTED]"),
+        ("docker exec db mysql -p123456 x", "docker exec db mysql -p[REDACTED] x"),
+        ("ssh -p 22 h 'mysql -pFAKE; mkdir -p dir'", "ssh -p 22 h 'mysql -p[REDACTED]; mkdir -p dir'"),
+        ("sshpass -p FAKE ssh -p 22 h", "sshpass -p [REDACTED] ssh -p 22 h"),
+        ("sshpass -pFAKE ssh -p 22 h", "sshpass -p[REDACTED] ssh -p 22 h"),
+        ('sshpass -p "FAKE FAKE" ssh h', "sshpass -p [REDACTED] ssh h"),
+        # AWS CLI.
+        ("aws configure set aws_secret_access_key FAKE", "aws configure set aws_secret_access_key [REDACTED]"),
+        ("aws configure set aws_session_token 'FAKE' x", "aws configure set aws_session_token [REDACTED] x"),
+        (
+            "aws configure set aws_secret_access_key FAKE --profile dev",
+            "aws configure set aws_secret_access_key [REDACTED] --profile dev",
+        ),
+        (
+            "aws --profile dev configure set aws_secret_access_key --region r --debug FAKE",
+            "aws --profile dev configure set aws_secret_access_key --region r --debug [REDACTED]",
+        ),
+        (
+            "aws configure set profile.dev.aws_secret_access_key\tFAKE",
+            "aws configure set profile.dev.aws_secret_access_key [REDACTED]",
+        ),
+        # Signed links.
+        ("https://x.example/a?sig=FAKE%2B%3D", "https://x.example/a?sig=[REDACTED]"),
+        ("'https://x.example/a?se=1&sig=FAKE&sp=r' x", "'https://x.example/a?se=1&sig=[REDACTED]&sp=r' x"),
+        ("https://x.example/a?se=1&amp;sig=FAKE", "https://x.example/a?se=1&amp;sig=[REDACTED]"),
+        ("https://x.example/a\\?sig\\=FAKE\\&sp=r", "https://x.example/a\\?sig\\=[REDACTED]\\&sp=r"),
+        ("https://x.example/a?X-Amz-Signature=FAKE", "https://x.example/a?X-Amz-Signature=[REDACTED]"),
+        ("https://x.example/a?Expires=1&Signature=FAKE", "https://x.example/a?Expires=1&Signature=[REDACTED]"),
+    ],
+)
+def test_redacts_cookies_webhooks_flags_and_signed_links(raw, expected):
+    assert clean(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "mkdir -p dir",
+        "mkdir -p /var/lib/mysql /data",
+        "sudo -u mysql mkdir -p dir",
+        "ssh -p 22 h",
+        "ssh mysql -p 22",
+        "sshpass -e ssh -p 22 h",
+        "docker run -p 8080:80 x",
+        "docker run --name mysql -p 3306:3306 mysql:8",
+        "docker run --name login -p 127.0.0.1:8080:80 x",
+        "docker compose -p proj up",
+        "mysql -u root -p < dump.sql",
+        "mysql -u root -p -e 'select 1'",
+        "mysql -u root db; mkdir -p dir",
+        "mysql -u root db | mkdir -p dir",
+        "bash -c 'mysql -u root -p' && mkdir -p dir",
+        "curl -b cookies.txt https://x.example/?a=b",
+        "curl --cookie-jar a=b https://x.example",
+        "git checkout -b topic=a",
+        "npm install cookie-parser",
+        "https://api.slack.com/services/a",
+        "https://discord.com/channels/1/2",
+        "aws configure get aws_secret_access_key --profile dev",
+        "aws configure set region us-east-1",
+        "set aws_secret_access_key before use",
+        "https://x.example/a?design=b&sigma=c",
+    ],
+)
+def test_text_near_the_new_patterns_is_untouched(text):
+    assert clean(text) == text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "mysql -u root -p\nmkdir -p dir",
+        "aws configure get aws_secret_access_key\r\nmkdir -p dir",
+        "curl -b\na=b",
+        "Cookie:\nHost: x",
+    ],
+)
+def test_a_new_line_is_not_the_value_of_an_option(text):
+    assert clean(text) == " ".join(text.split())
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        "curl -b ", "curl -b '", 'curl -b "a ', "curl -b a ", 'curl -b \\"', "curl -b a=", "-b '\\''", "--cookie ", "--cookie='",
+        "cookie:", '"cookie: ', "'cookie:a", '\\"cookie:', "cookie: a=b; ", 'cookie":"', "cookie ", "cookie:a;", "set-",
+        "hooks.slack.com/services/", "hooks.slack.com", "discord.com/api/webhooks/", "discord.com/api/v1", "discord.com//",
+        "docker login -p ", "docker login -p '", "mysql -p", "mysql -p ", 'mysql "-p', "mysql -p\\", "sshpass -p ", "docker ", "-p \t",
+        "aws configure set aws_secret_access_key ", "aws configure aws_session_token --profile ", "aws_session_token --debug ",
+        "?sig=", "&sig", "&amp;", "?sig=a", "\\=", "?x-amz-",
+    ],
+    ids=ascii,
+)  # fmt: skip
+@pytest.mark.parametrize("prefix", ["", "curl mysql aws configure docker login "], ids=["alone", "in-command"])
+def test_cookie_webhook_flag_and_link_patterns_take_linear_time(prefix, unit):
+    assert growth(lambda size: clean(prefix + unit * (size // len(unit))), 25_000, 100_000) < 10

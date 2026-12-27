@@ -51,6 +51,28 @@ _AUTHORIZATION = (
     rf"|(?(open){_AUTH_REST}|(?:(?<=[\s\"']){_AUTH_REST}|{_AUTH_BARE})))"
 )
 
+# A Cookie or Set-Cookie header, or a "Cookie": "..." entry. Quoted values run to
+# the closing quote; bare ones cover "a=b; c=d". A missing quote is accepted, so
+# that no text is scanned twice.
+# Like _GAP, but a plain new line starts the next command or header.
+_SPACE = r"(?:[^\S\r\n]|[\\`](?:\r?\n|(?=[ \t])))"
+_COOKIE_LABEL = r"(?:set-)?cookie"
+_COOKIE_COLON = r":(?!:)[ \t]*+"
+_COOKIE_HEADER = (
+    r"(?i)("
+    rf"""(?:\\["']{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}[\\`]*+["']?\s*+(?:=>?|:(?!:)|,)\s*+\\["'])"""
+    r"""(?=(?P<escaped>[^"'\\\r\n]))"""
+    rf"""|(?:"{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}["']?\s*+(?:=>?|:(?!:)|,)\s*+")(?=(?P<double>[^"\r\n]))"""
+    rf"""|(?:'{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}["']?\s*+(?:=>?|:(?!:)|,)\s*+')(?=(?P<single>[^'\r\n]))"""
+    rf"""|(?<![\w-]){_COOKIE_LABEL}:(?!:){_SPACE}*+)"""
+    r"""(?(escaped)(?:[^"'\\\r\n]|\\(?!["']))++"""
+    r"""|(?(double)(?:[^"\\\r\n]|\\.)++"""
+    r"""|(?(single)[^'\r\n]++"""
+    r"""|[^\s"'\\|&]++(?:(?<=;)[ \t]++[^\s"'\\|&;=]++=[^\s"'\\|&]*+)*+)))"""
+)
+
+_SLASH = r"(?:\\?/|%2F){1,4}+"
+
 _SECRETS: list[tuple[re.Pattern[str], str]] = [
     (
         re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY.*?(?:-----END [^-]{0,60}-----|\Z)", re.S),
@@ -94,6 +116,23 @@ _SECRETS: list[tuple[re.Pattern[str], str]] = [
     ),
     # Last, so that it cannot consume the label another pattern relies on.
     (re.compile(_AUTHORIZATION), rf"\1\3\4{REDACTED}"),
+    # The patterns below run after the ones above, so they only ever hide more.
+    (re.compile(_COOKIE_HEADER), rf"\1{REDACTED}"),
+    (
+        re.compile(
+            rf"(?i)(\b(?:hooks\.slack\.com(?::\d{{1,5}})?{_SLASH}services"
+            rf"|discord(?:app)?\.com(?::\d{{1,5}})?{_SLASH}api{_SLASH}(?:v\d{{1,3}}{_SLASH})?webhooks){_SLASH})"
+            r"(?:[\w.~%+=:@-]|\\?/)++"
+        ),
+        rf"\1{REDACTED}",
+    ),
+    (
+        re.compile(
+            r"(?i)((?:[?&]|&amp;|\\u0026)(?:sig|signature|x-(?:amz|goog)-signature)\\?=)"
+            r"""(?:[^\s"'\\&#<>|;()]|\\[=+/%])++"""
+        ),
+        rf"\1{REDACTED}",
+    ),
 ]
 
 
@@ -108,6 +147,116 @@ def _strip_ansi(match: re.Match[str]) -> str:
     return _C1_CSI.sub("", match["body"])
 
 
+# Options such as -p and -b hold a secret only for certain commands, so a small
+# scan tracks which commands the current pipeline segment names.
+_ARGUMENT = r"""(?:"[^"]*+"|'[^']*+'|[^\s"'\\`;&|])++"""
+_SHELL_TOKEN = re.compile(
+    r"""(?P<skip>\\(?:\r\n|[^\w])|`\r?\n|[<>]&|&>|(?<=[a-z])'(?=(?:t|s|re|ll|ve|d|m)\b))"""  # Escapes, "2>&1", "don't".
+    r"""|(?P<quote>["'])"""
+    r"""|(?P<end>[;&|\n])"""
+    # Not a name given to an option, as in "docker run --name mysql -p 80:80".
+    r"""|(?<![\w.-])(?<!-[ugoU][ ])(?<!--(?:user|name)[ =])(?<!--group[ =])"""
+    r"""(?P<word>curl|docker|podman|login|mysql|sshpass|ssh|scp|sftp|rsync|mkdir|aws|configure)(?:\.exe)?(?=["']?[\s\\`])"""
+    r"""|(?<![^\s"'])(?P<password>-p)"""
+    r"""|(?<![^\s"'])(?P<cookie>-[afgGijklLnNOqRsSv0-46#]{0,8}b|--cookie(?=[\s=\\`]))"""
+    r"""|(?<![\w-])(?P<aws>aws_(?:secret_access_key|session_token)(?![\w-])["']?"""
+    # Options may stand between the name and the value. Flags take no argument.
+    rf"""(?:{_SPACE}++--(?:(?:debug|no-[\w-]++)(?![\w-])|[\w-]++(?:=|{_SPACE}++){_ARGUMENT}))*+)(?={_SPACE})""",
+    re.S,
+)
+# A shell word, by the quote that surrounds it. Quotes of the other kind, or the
+# escaped same kind, group text inside it. Closing quotes are optional: see _ANSI.
+_BARE = r"""|"(?=[\w$%/+])[^"]*+"?|'(?=[\w$%/+])[^']*+'?|[^\s"'\\;&|()<>]|\\\Z)++"""
+_WORDS = {
+    "": re.compile(r"""(?:"(?:[^"\\]|\\.)*+"?|'[^']*+'?|\\.""" + _BARE, re.S),
+    '"': re.compile(r"""(?:\\"(?:[^"\\]|\\[^"])*+(?:\\")?+|\\.|'[^'"]*+'?""" + _BARE, re.S),
+    "'": re.compile(r"""(?:'\\''[^']*+(?:'\\'')?+|"(?:[^"\\']|\\[^'])*+"?|\\[^']""" + _BARE, re.S),
+}
+_WORDS['\\"'] = _WORDS['"']
+_QUOTED = {
+    '"': re.compile(r'(?:[^"\\]|\\.)++', re.S),
+    '\\"': re.compile(r'(?:[^"\\]|\\[^"])++'),
+    "'": re.compile(r"[^']++"),
+}
+_GLUED = re.compile(r"(?!\\'')\S")
+_SEPARATOR = re.compile(rf"{_SPACE}*+=?+")
+_PORTS = re.compile(r"""["']?(?:[\d.]++:)?(?:[\d-]++:)?[\d-]++(?:/\w++)?["']?""")
+
+
+def _redact_options(text: str) -> str:
+    """Redact cookies and passwords given as command options, in one pass."""
+    out: list[str] = []
+    copied = position = 0
+    names: set[str] = set()  # Commands named since the last separator.
+    # Open quotes (', " or \", each at most once) with the names set before them.
+    quotes: dict[str, set[str]] = {}
+    last_equals = text.rfind("=")
+    while token := _SHELL_TOKEN.search(text, position):
+        kind, position = token.lastgroup, token.end()
+        quote, mark = next(reversed(quotes), ""), token[0]
+        if quote == "'" and mark == "\\'":  # No escapes in single quotes.
+            kind, mark = "quote", "'"
+        if kind == "quote" or (mark == '\\"' and '"' in quotes):
+            if mark not in quotes:
+                quotes[mark] = set(names)
+                continue
+            while mark in quotes:  # Closing a quote also closes those inside it.
+                names |= quotes.popitem()[1]
+        elif kind == "end":
+            # A separator inside a quoted argument does not end the outer command.
+            names = set(quotes[quote]) if quote else set()
+        elif kind == "word":
+            word = token["word"]
+            if word in ("login", "configure"):
+                parent = "docker" if word == "login" else "aws"
+                if parent in names:
+                    names.add(word)
+            else:
+                names.add(word)
+                if word in ("ssh", "scp", "sftp", "rsync"):
+                    names.discard("sshpass")
+                elif word == "mkdir":
+                    names = {word}
+        elif kind in ("password", "cookie", "aws"):
+            if kind == "password":
+                wanted = not names.isdisjoint(("login", "mysql", "sshpass"))
+            elif kind == "cookie":
+                # A value without "=" is a file name.
+                wanted = ("curl" in names or token[0] == "--cookie") and position <= last_equals
+            else:
+                wanted = "configure" in names
+            if not wanted:
+                continue
+            start = _SEPARATOR.match(text, position).end()
+            pattern = _WORDS[quote]
+            if quote and text.endswith(quote, 0, token.start()):  # The whole option is quoted.
+                pattern = _QUOTED[quote]
+            elif quote and text.startswith(quote, start) and _GLUED.match(text, start + len(quote)):
+                pattern = _WORDS[""]  # Not a closing quote: an earlier one was unbalanced.
+            value = pattern.match(text, start)
+            if value is None:
+                continue
+            if kind == "cookie":
+                keep = "=" not in value[0] and (token[0] == "--cookie" or text[start - 1] != "=")
+            elif kind == "password" and names.isdisjoint(("login", "sshpass")):
+                # "mysql -p -e x" has no value; "ssh mysql -p 22" is a port.
+                spaced = start > position
+                remote = not names.isdisjoint(("docker", "podman", "ssh"))
+                keep = (spaced and value[0].startswith("-")) or (
+                    remote and (spaced or ":" in value[0]) and _PORTS.fullmatch(value[0]) is not None
+                )
+            else:
+                keep = False
+            if not keep:
+                out += (text[copied:start], REDACTED)
+                copied = value.end()
+                if kind == "password":
+                    names.discard("sshpass")
+            if not keep or kind == "cookie":
+                position = value.end()  # Never scan a value twice.
+    return "".join(out) + text[copied:]
+
+
 def clean(text: str, limit: int | None = None) -> str:
     """Return text as one printable line, redacted first and truncated last."""
     if limit is not None:
@@ -118,6 +267,7 @@ def clean(text: str, limit: int | None = None) -> str:
     text = _SURROGATE.sub("\ufffd", text)
     for pattern, replacement in _SECRETS:
         text = pattern.sub(replacement, text)
+    text = _redact_options(text)
     text = " ".join(text.split())
     if limit is not None and len(text) > limit:
         text = text[: limit - 3] + "..."
