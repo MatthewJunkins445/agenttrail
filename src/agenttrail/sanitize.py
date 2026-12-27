@@ -58,6 +58,12 @@ _AUTHORIZATION = (
 _SPACE = r"(?:[^\S\r\n]|[\\`](?:\r?\n|(?=[ \t])))"
 _COOKIE_LABEL = r"(?:set-)?cookie"
 _COOKIE_COLON = r":(?!:)[ \t]*+"
+# A whole value in quotes, as in a="b c". Inside a quoted header, a quote of the
+# same kind must be closed, or it is the end of the header.
+_COOKIE_QUOTED = (
+    r"""(?<==)(?:'\\''[^'\r\n]*+(?:'\\'')?|"(?:[^"\\\r\n]|\\.)*+"?|'[^'\r\n]*+'?"""
+    r"""|\\"(?:[^"\\\r\n]|\\[^"\r\n])*+(?:\\")?|\\'(?:[^'\\\r\n]|\\[^'\r\n])*+(?:\\')?)"""
+)
 _COOKIE_HEADER = (
     r"(?i)("
     rf"""(?:\\["']{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}[\\`]*+["']?\s*+(?:=>?|:(?!:)|,)\s*+\\["'])"""
@@ -66,9 +72,10 @@ _COOKIE_HEADER = (
     rf"""|(?:'{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}["']?\s*+(?:=>?|:(?!:)|,)\s*+')(?=(?P<single>[^'\r\n]))"""
     rf"""|(?<![\w-]){_COOKIE_LABEL}:(?!:){_SPACE}*+)"""
     r"""(?(escaped)(?:[^"'\\\r\n]|\\(?!["']))++"""
-    r"""|(?(double)(?:[^"\\\r\n]|\\.)++"""
-    r"""|(?(single)[^'\r\n]++"""
-    r"""|[^\s"'\\|&]++(?:(?<=;)[ \t]++[^\s"'\\|&;=]++=[^\s"'\\|&]*+)*+)))"""
+    r"""|(?(double)(?:[^"\\\r\n]|\\.|(?<==)"[\w.~%+/=-]++")++"""
+    r"""|(?(single)(?:[^'\r\n]|'\\''|(?<==)'[\w.~%+/=-]++')++"""
+    rf"""|(?:{_COOKIE_QUOTED}|[^\s"'\\|&])++"""
+    rf"""(?:(?<=;)[ \t]++[^\s"'\\|&;=]++=(?:{_COOKIE_QUOTED}|[^\s"'\\|&])*+)*+)))"""
 )
 
 _SLASH = r"(?:\\?/|%2F){1,4}+"
@@ -151,14 +158,15 @@ def _strip_ansi(match: re.Match[str]) -> str:
 # scan tracks which commands the current pipeline segment names.
 _ARGUMENT = r"""(?:"[^"]*+"|'[^']*+'|[^\s"'\\`;&|])++"""
 _SHELL_TOKEN = re.compile(
-    r"""(?P<skip>\\(?:\r\n|[^\w])|`\r?\n|[<>]&|&>|(?<=[a-z])'(?=(?:t|s|re|ll|ve|d|m)\b))"""  # Escapes, "2>&1", "don't".
+    r"""(?P<skip>[,\[]\s*+"""  # A new line inside a list does not end it.
+    r"""|\\(?:\r\n|[^\w])|`\r?\n|[<>]&|&>|(?<=[a-z])'(?=(?:t|s|re|ll|ve|d|m)\b))"""  # Escapes, "2>&1", "don't".
     r"""|(?P<quote>["'])"""
     r"""|(?P<end>[;&|\n])"""
     # Not a name given to an option, as in "docker run --name mysql -p 80:80".
     r"""|(?<![\w.-])(?<!-[ugoU][ ])(?<!--(?:user|name)[ =])(?<!--group[ =])"""
-    r"""(?P<word>curl|docker|podman|login|mysql|sshpass|ssh|scp|sftp|rsync|mkdir|aws|configure)(?:\.exe)?(?=["']?[\s\\`])"""
+    r"""(?P<word>curl|docker|podman|login|mysql|mysqldump|mariadb|sshpass|ssh|scp|sftp|rsync|mkdir|aws|configure)(?:\.exe)?(?=["']?[\s\\`,])"""
     r"""|(?<![^\s"'])(?P<password>-p)"""
-    r"""|(?<![^\s"'])(?P<cookie>-[afgGijklLnNOqRsSv0-46#]{0,8}b|--cookie(?=[\s=\\`]))"""
+    r"""|(?<![^\s"'])(?P<cookie>-[afgGijklLnNOqRsSv0-46#]{0,8}b|--cookie(?=[\s=\\`"']))"""
     r"""|(?<![\w-])(?P<aws>aws_(?:secret_access_key|session_token)(?![\w-])["']?"""
     # Options may stand between the name and the value. Flags take no argument.
     rf"""(?:{_SPACE}++--(?:(?:debug|no-[\w-]++)(?![\w-])|[\w-]++(?:=|{_SPACE}++){_ARGUMENT}))*+)(?={_SPACE})""",
@@ -178,9 +186,20 @@ _QUOTED = {
     '\\"': re.compile(r'(?:[^"\\]|\\[^"])++'),
     "'": re.compile(r"[^']++"),
 }
+_QUOTE = r"""(?:'\\''|\\?["'])"""
+_OPENED = re.compile(rf"{_QUOTE}\Z")
+_CLOSED = re.compile(_QUOTE)
+# The next string of a list such as ["-p", "value"], after the first closing quote.
+_ITEM = re.compile(
+    r"""\s*+,\s*+[A-Za-z]{0,2}+(?:'\\''(?P<shell>[^']++)|"(?P<double>(?:[^"\\]|\\.)++)|'(?P<single>(?:[^'\\]|\\.)++)"""
+    r"""|\\"(?P<escaped>(?:\\{3}"|[^"\\]|\\[^"])++)|\\'(?P<escaped_single>(?:\\{3}'|[^'\\]|\\[^'])++))""",
+    re.S,
+)
+_LIST = re.compile(r"\s*+,")
 _GLUED = re.compile(r"(?!\\'')\S")
 _SEPARATOR = re.compile(rf"{_SPACE}*+=?+")
 _PORTS = re.compile(r"""["']?(?:[\d.]++:)?(?:[\d-]++:)?[\d-]++(?:/\w++)?["']?""")
+_SAME_COMMAND = {"podman": "docker", "mysqldump": "mysql", "mariadb": "mysql"}
 
 
 def _redact_options(text: str) -> str:
@@ -196,6 +215,14 @@ def _redact_options(text: str) -> str:
         quote, mark = next(reversed(quotes), ""), token[0]
         if quote == "'" and mark == "\\'":  # No escapes in single quotes.
             kind, mark = "quote", "'"
+        whole = False  # Whether quotes surround just this word or option.
+        if kind in ("word", "password", "cookie"):
+            opened = _OPENED.search(text, max(token.start() - 4, 0), token.start())
+            if opened and text.startswith(opened[0], position):
+                whole, position = True, position + len(opened[0])
+                if quote == opened[0]:  # Its quotes change nothing, so treat it as unquoted.
+                    names = quotes.popitem()[1]
+                    quote = next(reversed(quotes), "")
         if kind == "quote" or (mark == '\\"' and '"' in quotes):
             if mark not in quotes:
                 quotes[mark] = set(names)
@@ -206,7 +233,7 @@ def _redact_options(text: str) -> str:
             # A separator inside a quoted argument does not end the outer command.
             names = set(quotes[quote]) if quote else set()
         elif kind == "word":
-            word = token["word"]
+            word = _SAME_COMMAND.get(token["word"], token["word"])
             if word in ("login", "configure"):
                 parent = "docker" if word == "login" else "aws"
                 if parent in names:
@@ -227,33 +254,43 @@ def _redact_options(text: str) -> str:
                 wanted = "configure" in names
             if not wanted:
                 continue
-            start = _SEPARATOR.match(text, position).end()
-            pattern = _WORDS[quote]
-            if quote and text.endswith(quote, 0, token.start()):  # The whole option is quoted.
-                pattern = _QUOTED[quote]
-            elif quote and text.startswith(quote, start) and _GLUED.match(text, start + len(quote)):
-                pattern = _WORDS[""]  # Not a closing quote: an earlier one was unbalanced.
-            value = pattern.match(text, start)
-            if value is None:
-                continue
+            if whole and _LIST.match(text, position):
+                item = _ITEM.match(text, position)
+                if item is None:  # Not a string, such as a variable.
+                    continue
+                start, end = item.span(item.lastgroup)
+                closed = _CLOSED.match(text, end)
+                resume = closed.end() if closed else end
+            else:
+                start = _SEPARATOR.match(text, position).end()
+                pattern = _WORDS[quote]
+                if quote and not whole and text.endswith(quote, 0, token.start()):  # As in "-pvalue".
+                    pattern = _QUOTED[quote]
+                elif quote and text.startswith(quote, start) and _GLUED.match(text, start + len(quote)):
+                    pattern = _WORDS[""]  # Not a closing quote: an earlier one was unbalanced.
+                value = pattern.match(text, start)
+                if value is None:
+                    continue
+                end = resume = value.end()
+            value = text[start:end]
             if kind == "cookie":
-                keep = "=" not in value[0] and (token[0] == "--cookie" or text[start - 1] != "=")
+                keep = "=" not in value and (token[0] == "--cookie" or text[start - 1] != "=")
             elif kind == "password" and names.isdisjoint(("login", "sshpass")):
                 # "mysql -p -e x" has no value; "ssh mysql -p 22" is a port.
                 spaced = start > position
-                remote = not names.isdisjoint(("docker", "podman", "ssh"))
-                keep = (spaced and value[0].startswith("-")) or (
-                    remote and (spaced or ":" in value[0]) and _PORTS.fullmatch(value[0]) is not None
+                remote = not names.isdisjoint(("docker", "ssh"))
+                keep = (spaced and value.startswith("-")) or (
+                    remote and (spaced or ":" in value) and _PORTS.fullmatch(value) is not None
                 )
             else:
                 keep = False
             if not keep:
                 out += (text[copied:start], REDACTED)
-                copied = value.end()
+                copied = end
                 if kind == "password":
                     names.discard("sshpass")
             if not keep or kind == "cookie":
-                position = value.end()  # Never scan a value twice.
+                position = resume  # Never scan a value twice.
     return "".join(out) + text[copied:]
 
 

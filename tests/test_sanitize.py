@@ -436,3 +436,103 @@ def test_a_new_line_is_not_the_value_of_an_option(text):
 @pytest.mark.parametrize("prefix", ["", "curl mysql aws configure docker login "], ids=["alone", "in-command"])
 def test_cookie_webhook_flag_and_link_patterns_take_linear_time(prefix, unit):
     assert growth(lambda size: clean(prefix + unit * (size // len(unit))), 25_000, 100_000) < 10
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        # Quoted flags.
+        ('docker login "-p" FAKE r', 'docker login "-p" [REDACTED] r'),
+        ("docker login '-p' 'FAKE FAKE' r", "docker login '-p' [REDACTED] r"),
+        ('"docker" "login" "-p" "FAKE FAKE" "r"', '"docker" "login" "-p" [REDACTED] "r"'),
+        ('mysql "-p"FAKE db', 'mysql "-p"[REDACTED] db'),
+        ("sshpass '-p' FAKE ssh -p 22 h", "sshpass '-p' [REDACTED] ssh -p 22 h"),
+        ("curl '-sb' a=FAKE x", "curl '-sb' [REDACTED] x"),
+        ('curl "--cookie" "a=FAKE; b=FAKE" x', 'curl "--cookie" [REDACTED] x'),
+        ("bash -c \"docker login '-p' FAKE\" x", "bash -c \"docker login '-p' [REDACTED]\" x"),
+        ('bash -c "docker login \\"-p\\" FAKE" x', 'bash -c "docker login \\"-p\\" [REDACTED]" x'),
+        ("bash -c 'curl '\\''-b'\\'' a=FAKE x' y", "bash -c 'curl '\\''-b'\\'' [REDACTED] x' y"),
+        # Lists.
+        ('["docker", "login", "-p", "FAKE", "r"]', '["docker", "login", "-p", "[REDACTED]", "r"]'),
+        ("['docker','login','-p','FAKE','r']", "['docker','login','-p','[REDACTED]','r']"),
+        ('["docker", "login", "-p=FAKE", "r"]', '["docker", "login", "-p=[REDACTED]", "r"]'),
+        ('[\\"mysql\\", \\"-p\\", \\"FAKE FAKE\\", \\"db\\"]', '[\\"mysql\\", \\"-p\\", \\"[REDACTED]\\", \\"db\\"]'),
+        ('["mysql", "-pFAKE FAKE", "db"]', '["mysql", "-p[REDACTED]", "db"]'),
+        ("['mysqldump', '-p', 'FA\\'KE \\\"FAKE', 'db']", "['mysqldump', '-p', '[REDACTED]', 'db']"),
+        ("['mariadb', '-p', f'FAKE{x}']", "['mariadb', '-p', f'[REDACTED]']"),
+        (
+            '["sshpass", "-p", "FAKE", "ssh", "-p", "22", "h"]',
+            '["sshpass", "-p", "[REDACTED]", "ssh", "-p", "22", "h"]',
+        ),
+        ('["curl", "-b", "a=FAKE; b=FAKE", "x"]', '["curl", "-b", "[REDACTED]", "x"]'),
+        ('["curl", "-ba=FAKE", "--cookie=b=FAKE"]', '["curl", "-b[REDACTED]", "--cookie=[REDACTED]"]'),
+        (
+            '[\n  "docker",\n  "login", "-u", user,\n  "-p",\n  "FAKE",\n]\nmkdir -p dir',
+            '[ "docker", "login", "-u", user, "-p", "[REDACTED]", ] mkdir -p dir',
+        ),
+        (
+            '{"command": "podman", "args": [\n"login", "-p", "FAKE"]}',
+            '{"command": "podman", "args": [ "login", "-p", "[REDACTED]"]}',
+        ),
+        (
+            "python -c 'run(['\\''mysql'\\'', '\\''-p'\\'', '\\''FAKE'\\''])' x",
+            "python -c 'run(['\\''mysql'\\'', '\\''-p'\\'', '\\''[REDACTED]'\\''])' x",
+        ),
+        # Quoted cookie values.
+        ('Cookie: a="FAKE FAKE"; b=FAKE; c="FAKE" x', "Cookie: [REDACTED] x"),
+        ("Set-Cookie: a='FAKE FAKE'; Path=/\nHost: x", "Set-Cookie: [REDACTED] Host: x"),
+        ('curl -H Cookie:a=\\"FAKE\\" x', "curl -H Cookie:[REDACTED] x"),
+        ("curl -H Cookie:a=\\'FAKE\\' x", "curl -H Cookie:[REDACTED] x"),
+        ('curl -H "Cookie: a="FAKE"" x', 'curl -H "Cookie: [REDACTED]" x'),
+        ("curl -H 'Cookie: a='FAKE'' x", "curl -H 'Cookie: [REDACTED]' x"),
+        ("sh -c 'curl -H \"Cookie: a='\\''FAKE'\\''\" x'", "sh -c 'curl -H \"Cookie: [REDACTED]\" x'"),
+        ("curl -H 'Cookie: a='\\''FAKE'\\''' x", "curl -H 'Cookie: [REDACTED]' x"),
+        ("echo 'Cookie:a=\"FAKE\"' x", "echo 'Cookie:[REDACTED]' x"),
+        ('{"Cookie": "a=", "b": "c"}', '{"Cookie": "[REDACTED]", "b": "c"}'),
+        # Related commands.
+        ("mysqldump -u root -pFAKE db > d.sql", "mysqldump -u root -p[REDACTED] db > d.sql"),
+        ("/usr/bin/mariadb -p'FAKE FAKE' db", "/usr/bin/mariadb -p[REDACTED] db"),
+        ("podman login -p=FAKE r && podman run -p 8080:80 x", "podman login -p=[REDACTED] r && podman run -p 8080:80 x"),
+    ],
+)
+def test_redacts_quoted_flags_lists_cookie_values_and_related_commands(raw, expected):
+    assert clean(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "mkdir '-p' dir",
+        '["sudo", "-u", "mysql", "mkdir", "-p", "dir"]',
+        '["sshpass", "-e", "ssh", "-p", "22", "h"]',
+        '["docker", "run", "--name", "mysql", "-p", "3306:3306", "mysql:8"]',
+        "docker run --name mariadb -p 3306:3306 mariadb:11",
+        "podman run '-p' 8080:80 x",
+        'mysqldump "-p" --all-databases',
+        "['mariadb', '-p', '-e', 'select 1']",
+        '["mysql", "-p", password]',
+        "curl '-b' cookies.txt https://x.example/?a=b",
+        '["curl", "--cookie", "cookies.txt", "https://x.example/?a=b"]',
+        'run(["mysql", "db"]); run(["mkdir", "-p", "dir"])',
+    ],
+)
+def test_quoted_and_listed_flags_without_a_secret_are_untouched(text):
+    assert clean(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        '"-p" ', "'-p' ", '"-p", ', '"-p", "', "'-p', '", "'-p', \"- ", '"-p", \\"- ', '\\"-p\\", ', "'\\''-p'\\'' ",
+        '"-b", ', "'-b', 'a ", '"-b", "a=', '"--cookie" ', '"mysql", ', '["', "[ ", ", ", ",\n", '"-p", "\\', "'mkdir', ",
+        'cookie: a="', "cookie:a='", 'cookie:a=\\"', "cookie:a='\\''", '="', '"cookie: a="F', "'cookie: a='F", "; a='",
+    ],
+    ids=ascii,
+)  # fmt: skip
+@pytest.mark.parametrize(
+    "prefix",
+    ["", "curl mysqldump mariadb podman login ", 'cookie: a="', '"cookie: a='],
+    ids=["alone", "in-command", "in-cookie", "in-quoted-cookie"],
+)
+def test_quoted_flag_list_and_cookie_patterns_take_linear_time(prefix, unit):
+    assert growth(lambda size: clean(prefix + unit * (size // len(unit))), 32_768, 131_072) < 10

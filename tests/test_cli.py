@@ -242,3 +242,105 @@ def test_ordinary_p_flags_stay_readable(tmp_path, capsys, command, mode):
     out = capsys.readouterr().out
     assert command in out
     assert "[REDACTED]" not in out
+
+
+QUOTED_FLAGS = [
+    f"{command} {quote}{flag}{quote} {value}"
+    for command, flag, value in [
+        ("docker login", "-p", "FAKECRED"),
+        ("podman login", "-p", "FAKECRED"),
+        ("sshpass", "-p", "FAKECRED ssh h"),
+        ("mysql", "-p", "FAKECRED"),
+        ("mysqldump", "-p", "FAKECRED"),
+        ("mariadb", "-p", "FAKECRED"),
+        ("curl", "-b", "a=FAKECRED https://x.example"),
+        ("curl", "--cookie", "a=FAKECRED https://x.example"),
+    ]
+    for quote in "\"'"
+]
+LISTS = [
+    "python -c '" + str(items).replace("'", '"') + "'" if quote == '"' else f'python -c "{items}"'
+    for items in [
+        ["docker", "login", "-p", "FAKECRED"],
+        ["podman", "login", "-u", "me", "-p", "FAKECRED"],
+        ["docker", "login", "-pFAKECRED"],
+        ["sshpass", "-p", "FAKECRED", "ssh", "h"],
+        ["sshpass", "-pFAKECRED", "ssh", "h"],
+        ["mysql", "-p", "FAKECRED"],
+        ["mysql", "-pFAKECRED"],
+        ["mysqldump", "-p", "FAKECRED"],
+        ["mysqldump", "-pFAKECRED"],
+        ["mariadb", "-p", "FAKECRED"],
+        ["mariadb", "-pFAKECRED"],
+        ["curl", "-b", "a=FAKECRED"],
+        ["curl", "--cookie", "a=FAKECRED"],
+        ["curl", "--cookie=a=FAKECRED"],
+    ]
+    for quote in "\"'"
+]
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        *QUOTED_FLAGS,
+        *LISTS,
+        # Quoted cookie values.
+        'echo Cookie: a="FAKECRED"',
+        "echo Cookie: a='FAKECRED'",
+        'echo Set-Cookie: a="FAKECRED"',
+        "echo 'Cookie: a=\"FAKECRED\"'",
+        'curl -H Cookie:a=\\"FAKECRED\\" https://x.example',
+        'curl -H Set-Cookie:a=\\"FAKECRED\\" https://x.example',
+        'curl -H "Cookie: a=\\"FAKECRED\\"" https://x.example',
+        # Related commands.
+        "mysqldump -pFAKECRED db",
+        "mysqldump -p FAKECRED db",
+        "mysqldump -p'FAKECRED' db",
+        'mysqldump "-pFAKECRED" db',
+        "mariadb -pFAKECRED db",
+        "mariadb -p FAKECRED db",
+        "mariadb -p'FAKECRED' db",
+        "mariadb '-pFAKECRED' db",
+        "podman login -p FAKECRED r.example",
+        "podman login -pFAKECRED r.example",
+        "podman login -p 'FAKECRED' r.example",
+        "podman login '-pFAKECRED' r.example",
+    ],
+)
+def test_quoted_and_listed_secrets_never_reach_the_output(tmp_path, capsys, command, mode):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command=f"{command} | tee ~/.bashrc")])
+    assert main([str(log), *mode]) >= 2
+    out = capsys.readouterr().out
+    assert "[REDACTED]" in out
+    assert "FAKECRED" not in out
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "mkdir -p dir",
+        "mkdir '-p' dir",
+        "ssh -p 22 h",
+        "ssh '-p' 22 h",
+        "docker run -p 8080:80 x",
+        "docker run '-p' 8080:80 x",
+        "podman run -p 8080:80 x",
+        "podman run '-p' 8080:80 x",
+        "curl -b cookies.txt https://x.example",
+        "curl '-b' cookies.txt https://x.example",
+        "python -c \"['mkdir', '-p', 'dir']\"",
+        "python -c \"['ssh', '-p', '22', 'h']\"",
+        "python -c \"['docker', 'run', '-p', '8080:80', 'x']\"",
+        "python -c \"['podman', 'run', '-p', '8080:80', 'x']\"",
+        "python -c \"['curl', '-b', 'cookies.txt']\"",
+    ],
+)
+def test_ordinary_flags_stay_readable_when_quoted_or_listed(tmp_path, capsys, command, mode):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command=f"{command} | tee ~/.bashrc")])
+    assert main([str(log), *mode]) == 2
+    out = capsys.readouterr().out
+    assert (json.dumps(command)[1:-1] if mode else command) in out
+    assert "[REDACTED]" not in out
