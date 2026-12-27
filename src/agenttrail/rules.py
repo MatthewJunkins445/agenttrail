@@ -9,10 +9,11 @@ from dataclasses import dataclass
 from agenttrail import paths
 from agenttrail.actions import Action
 from agenttrail.loader import Event
-from agenttrail.sanitize import clean
+from agenttrail.sanitize import clean, clean_name, clean_path, printable
 
 DEFAULT_WINDOW = 10
 EXCERPT_LIMIT = 200
+MESSAGE_LIMIT = 400
 
 
 @dataclass(frozen=True)
@@ -137,19 +138,21 @@ def evaluate(
         if len(recent) < len(sources.steps):
             sources = _Sources(recent)
         found: dict[tuple[str, str], Finding] = {}
-        excerpts: dict[str, str] = {}  # Many findings can share one long excerpt.
+        excerpts: dict[tuple[str, bool], str] = {}  # Many findings can share one long excerpt.
 
-        def report(rule_id: str, message: str, steps: list[Step]) -> None:
+        def report(rule_id: str, message: str, steps: list[Step], *values: str) -> None:
+            """Report a message of our own wording, with a {} for each path from the log."""
             # Nested scripts can surface one download-and-run in several ways.
-            key = (rule_id, "" if rule_id == "AT002" else message)
+            key = (rule_id, "" if rule_id == "AT002" else message.format(*values))
             if key not in found:
-                found[key] = _finding(rule_id, file, message, steps, excerpts)
+                shown = message.format(*(clean_path(value, MESSAGE_LIMIT) for value in values))
+                found[key] = _finding(rule_id, file, shown, steps, excerpts)
 
         sent = False
         for action in actions:
             step = (event, action)
             if action.kind in ("write", "edit", "fetch") and (kind := paths.persistence_kind(action.value)):
-                report("AT001", f"Writes to {kind}: {action.value}", [step])
+                report("AT001", f"Writes to {kind}: {{}}", [step], action.value)
             elif action.kind == "remote":
                 report("AT002", action.value[:1].upper() + action.value[1:], [step])
             elif action.kind == "bypass":
@@ -158,8 +161,9 @@ def evaluate(
                 reads.append(step)
             elif action.kind == "send" and reads and not sent:
                 sent = True
-                secrets = ", ".join(dict.fromkeys(read.value for _, read in reads[:5]))
-                report("AT004", f"Reads {secrets}, then contacts the network with {action.value}", [*reads, step])
+                secrets = dict.fromkeys(read.value for _, read in reads[:5])
+                message = f"Reads {', '.join('{}' for _ in secrets)}, then contacts the network with {action.value}"
+                report("AT004", message, [*reads, step], *secrets)
 
             if action.kind in ("fetch", "mark") or (action.kind == "write" and paths.is_script(action.value)):
                 sources.add(step)
@@ -167,23 +171,30 @@ def evaluate(
                 # Taken out, because re-running the same file adds no information.
                 if chain := sources.take(action.value):
                     verbs = dict.fromkeys(_VERBS[source.kind] for _, source in chain)
-                    message = f"{' and '.join(verbs)} {action.value}, then executes it"
-                    report("AT005", message[0].upper() + message[1:], [*chain, step])
+                    message = f"{' and '.join(verbs)} {{}}, then executes it"
+                    report("AT005", message[0].upper() + message[1:], [*chain, step], action.value)
         yield from sorted(found.values(), key=lambda finding: finding.rule_id)
 
 
 _VERBS = {"fetch": "downloads", "write": "writes", "mark": "makes executable"}
 
 
-def _finding(rule_id: str, file: str, message: str, steps: list[Step], excerpts: dict[str, str]) -> Finding:
+def _finding(rule_id: str, file: str, message: str, steps: list[Step], excerpts: dict[tuple[str, bool], str]) -> Finding:
     rule = RULES[rule_id]
     # One evidence entry per event; the last step is what completed the pattern.
     latest = {event.index: (event, action) for event, action in steps}
     for _, action in latest.values():
-        if action.excerpt not in excerpts:
-            excerpts[action.excerpt] = clean(action.excerpt, EXCERPT_LIMIT)
+        key = (action.excerpt, action.from_file_tool)
+        if key not in excerpts:
+            excerpts[key] = _excerpt(action)
     evidence = [
-        Evidence(event.index, event.line, clean(event.tool, 60), excerpts[action.excerpt])
+        Evidence(event.index, event.line, clean_path(event.tool, 60), excerpts[action.excerpt, action.from_file_tool])
         for event, action in latest.values()
     ]
-    return Finding(rule.id, rule.title, rule.severity, clean(file), clean(message, 400), evidence)
+    return Finding(rule.id, rule.title, rule.severity, clean_name(file), printable(message)[:MESSAGE_LIMIT], evidence)
+
+
+def _excerpt(action: Action) -> str:
+    if action.from_file_tool:
+        return f"file_path={clean_path(action.excerpt, EXCERPT_LIMIT)}"
+    return clean(action.excerpt, EXCERPT_LIMIT)

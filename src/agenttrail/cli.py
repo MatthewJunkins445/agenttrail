@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from collections.abc import Callable
 from typing import NoReturn
@@ -11,7 +12,7 @@ from agenttrail import __version__
 from agenttrail.loader import DEFAULT_MAX_FILE_BYTES, DEFAULT_MAX_LINE_BYTES, TargetError
 from agenttrail.report import EXIT_ERROR, exit_code, to_json, to_text
 from agenttrail.rules import DEFAULT_WINDOW
-from agenttrail.sanitize import clean
+from agenttrail.sanitize import HIDDEN, clean, printable
 from agenttrail.scanner import scan
 
 
@@ -19,7 +20,10 @@ class _ArgumentParser(argparse.ArgumentParser):
     def error(self, message: str) -> NoReturn:
         # argparse exits with 2 by default, which here means "high severity".
         self.print_usage(sys.stderr)
-        self.exit(EXIT_ERROR, f"{self.prog}: error: {clean(message)}\n")
+        # Messages quote what was typed, which may hold a secret too.
+        message, separator, typed = message.partition("unrecognized arguments: ")
+        message = re.sub(r"'.*'", HIDDEN, message, flags=re.S) + separator + clean(typed)
+        self.exit(EXIT_ERROR, f"{self.prog}: error: {printable(message)}\n")
 
 
 def _integer(minimum: int, maximum: int | None = None) -> Callable[[str], int]:
@@ -72,7 +76,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         report = scan(args.target, args.window, args.max_line_bytes, args.max_file_bytes)
     except TargetError as error:
-        print(f"agenttrail: error: {clean(str(error))}", file=sys.stderr)
+        print(f"agenttrail: error: {printable(str(error))}", file=sys.stderr)
         return EXIT_ERROR
     print(to_json(report) if args.json else to_text(report))
     return exit_code(report)

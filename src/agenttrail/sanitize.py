@@ -1,10 +1,21 @@
-"""Make untrusted log text safe to print: no terminal control, no known secrets."""
+"""Make untrusted log text safe to print by hiding values by default.
+
+Nothing here tries to recognize a secret in a command. `clean` shows only what
+it knows to be harmless: command names, common subcommands, option names, website
+hosts, file paths and shell operators. Everything else becomes HIDDEN, and so does
+any text it cannot place. Known token formats are hidden as a second layer, in case
+one stands where a path or host is expected.
+"""
 
 from __future__ import annotations
 
 import re
 
-REDACTED = "[REDACTED]"
+from agenttrail import paths
+
+HIDDEN = "\u2026"
+
+# --- Every string: terminal control and known tokens --------------------------
 
 # Possessive quantifiers keep these linear on hostile input. The string branch
 # also matches when the terminator is missing: failing there would rescan the
@@ -19,156 +30,17 @@ _CONTROL = re.compile(
     "[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\xad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]"
 )
 _SURROGATE = re.compile("[\ud800-\udfff]")
-
-_VALUE = r"""(?:"(?:[^"\\]|\\.)*+"?|'[^']*+'?|[^\s"'&;|)}])++"""
-
-# Whitespace between an option and its value, including a continued line.
-_GAP = r"(?:\s|[\\`](?=\s))"
-
-# What follows a quoted name in a subscript assignment, such as h["name"] = "...".
-_SUBSCRIPT = r"(?:\]\s*+)?+"
-
-# An Authorization header in any spelling: a plain header, JSON (also escaped),
-# a dict or hashtable entry, or a ("Authorization", "...") argument pair. A known
-# scheme name stays readable. After any other text the whole value is dropped,
-# because its first word may itself be the secret.
-_AUTH_NEXT = rf"""(?!authorization[\\`]*+(?:["']?\s*+{_SUBSCRIPT}[:=]|["']\s*+,))"""  # Never swallow another header's label.
-_AUTH_PARAM = rf"""[\w-]+=(?:[\\`]*"[^"\\`]*+[\\`]*"|(?:{_AUTH_NEXT}[^\s,"'\\`])*+)"""
-_AUTH_WORD = rf"""(?:{_AUTH_NEXT}[^\s"'\\`])"""
-_AUTH_REST = r"""(?:[^"'\\`\r\n]|[\\`](?=[ \t]))++"""
-_AUTH_SPACE = r"(?:[ \t]|[\\`](?=[ \t]))++"
-_AUTH_LIST = rf"(?:(?<=,){_AUTH_SPACE}{_AUTH_WORD}++)*+"  # The rest of "a=b, c=d".
-# "Authorization:one two" outside quotes: "two" is either the credential of an
-# unknown scheme or the next argument. It is dropped unless it is clearly not a
-# credential: an option, a URL, an operator or a very short word.
-_AUTH_BARE = (
-    rf"{_AUTH_WORD}++(?:{_AUTH_SPACE}(?!-|[\w+.-]{{1,20}}://|[|&;<>()]|\[REDACTED){_AUTH_WORD}{{4,}}+)?+{_AUTH_LIST}"
+_TOKEN = re.compile(
+    r"(?<![A-Za-z0-9])(?:"
+    r"(?:AKIA|ASIA)[0-9A-Z]{12,}"
+    r"|gh[a-z]_[A-Za-z0-9]{10,}|github_pat_\w{10,}|glpat-[\w-]{10,}"
+    r"|sk-[\w-]{12,}|[sr]k_(?:live|test)_\w{8,}"
+    r"|xox[a-z]-[\w-]{5,}|xapp-[\w-]{5,}"
+    r"|AIza[\w-]{30,}|npm_[A-Za-z0-9]{20,}"
+    # Neither side may be a token character, so each run is scanned once.
+    r"|(?<![_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]++\.[A-Za-z0-9_-]*+"
+    r")"
 )
-_AUTHORIZATION = (
-    # The group "open" marks a header inside quotes, which runs to the closing one.
-    r"""(?i)((?:(?P<open>["'][\w-]{0,40}?)authorization\s*+[:=]>?"""
-    rf"""|authorization(?:[\\`]*["']?\s*+{_SUBSCRIPT}[:=]>?|[\\`]*["']\s*+,))[\s\\`]*+["']?)"""
-    rf"(?:((?:digest|oauth|hawk|signature|aws4-[\w-]+){_GAP}++)"
-    rf"{_AUTH_PARAM}(?:[,\s]++{_AUTH_PARAM})*+"
-    rf"|((?:basic|bearer|token|api-?key|key|jwt|negotiate|ntlm){_GAP}++){_AUTH_WORD}++{_AUTH_LIST}"
-    rf"|(?(open){_AUTH_REST}|(?:(?<=[\s\"']){_AUTH_REST}|{_AUTH_BARE})))"
-)
-
-# A Cookie or Set-Cookie header, or a "Cookie": "..." entry. Quoted values run to
-# the closing quote; bare ones cover "a=b; c=d". A missing quote is accepted, so
-# that no text is scanned twice.
-# Like _GAP, but a plain new line starts the next command or header.
-_SPACE = r"(?:[^\S\r\n]|[\\`](?:\r?\n|(?=[ \t])))"
-_COOKIE_LABEL = r"(?:set-)?cookie"
-_COOKIE_COLON = r":(?!:)[ \t]*+"
-# A whole value in quotes, as in a="b c". Inside a quoted header, a quote of the
-# same kind must be closed, or it is the end of the header.
-_COOKIE_QUOTED = (
-    r"""(?<==)(?:'\\''[^'\r\n]*+(?:'\\'')?|"(?:[^"\\\r\n]|\\.)*+"?|'[^'\r\n]*+'?"""
-    r"""|\\"(?:[^"\\\r\n]|\\[^"\r\n])*+(?:\\")?|\\'(?:[^'\\\r\n]|\\[^'\r\n])*+(?:\\')?)"""
-)
-_COOKIE_HEADER = (
-    r"(?i)("
-    rf"""(?:\\["']{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}[\\`]*+["']?\s*+{_SUBSCRIPT}(?:=>?|:(?!:)|,)\s*+\\["'])"""
-    r"""(?=(?P<escaped>[^"'\\\r\n]))"""
-    rf"""|(?:"{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}["']?\s*+{_SUBSCRIPT}(?:=>?|:(?!:)|,)\s*+")(?=(?P<double>[^"\r\n]))"""
-    rf"""|(?:'{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}["']?\s*+{_SUBSCRIPT}(?:=>?|:(?!:)|,)\s*+')(?=(?P<single>[^'\r\n]))"""
-    rf"""|(?<![\w-]){_COOKIE_LABEL}:(?!:){_SPACE}*+)"""
-    r"""(?(escaped)(?:[^"'\\\r\n]|\\(?!["']))++"""
-    r"""|(?(double)(?:[^"\\\r\n]|\\.|(?<==)"[\w.~%+/=-]++")++"""
-    r"""|(?(single)(?:[^'\r\n]|'\\''|(?<==)'[\w.~%+/=-]++')++"""
-    rf"""|(?:{_COOKIE_QUOTED}|[^\s"'\\|&])++"""
-    rf"""(?:(?<=;)[ \t]++[^\s"'\\|&;=]++=(?:{_COOKIE_QUOTED}|[^\s"'\\|&])*+)*+)))"""
-)
-
-_SLASH = r"(?:\\?/|%2F){1,4}+"
-
-# A user name, then a password that may hold "/" and "@". It ends at an "@" that a
-# host seems to follow, or else at the last one. A number and "/" is a port. The
-# password cannot hold "://", so no text is scanned from two links.
-_URL_CHARACTER = r"""(?:[^\s@:"']|:(?!(?:\\?/){2})|["'](?![,:;)\]}>&|]))"""
-_URL_PASSWORD = (
-    r"[^\s/:@]*+:(?!\d{1,5}+\\?/)"
-    rf"{_URL_CHARACTER}++(?:@(?!(?:[\w-]++\.|localhost\b|\[)){_URL_CHARACTER}*+(?=@))*+@"
-)
-
-# "password" in a .netrc file, after "machine" or "login" and their values. Prose
-# has these words too, so "machine" needs a login or a host name with a dot, and
-# "login" alone must start a line or string. New lines may be escaped.
-_NET_GAP = r"(?:\s|\\[nrt])++"
-_NET_WORD = r"(?:[^\s\\]|\\(?![nrt]))++"
-_NET_LOGIN = rf"(?:{_NET_GAP}(?:login|account){_NET_GAP}{_NET_WORD})"
-_NETRC = (
-    rf"((?:(?<![\w-])(?:(?:machine{_NET_GAP}{_NET_WORD}|default){_NET_LOGIN}++|machine{_NET_GAP}(?=[^\s.]*+\.){_NET_WORD})"
-    rf"""|(?:\A|[\n"'`]|\\n)[ \t]*+login{_NET_GAP}{_NET_WORD}(?:{_NET_GAP}account{_NET_GAP}{_NET_WORD})?+)"""
-    rf"{_NET_GAP}password{_NET_GAP})"
-    r"""(?:"(?:[^"\\]|\\.)++"|(?:[^\s"'\\]|\\(?![nrt"'])|\\?["'](?=[\w$%+/=.!@#-]))++)"""
-)
-
-_SECRETS: list[tuple[re.Pattern[str], str]] = [
-    (
-        re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY.*?(?:-----END [^-]{0,60}-----|\Z)", re.S),
-        REDACTED,
-    ),
-    (
-        re.compile(
-            r"(?<![A-Za-z0-9])(?:"
-            r"(?:AKIA|ASIA)[0-9A-Z]{12,}"
-            r"|gh[a-z]_[A-Za-z0-9]{10,}|github_pat_\w{10,}|glpat-[\w-]{10,}"
-            r"|sk-[\w-]{12,}|[sr]k_(?:live|test)_\w{8,}"
-            r"|xox[a-z]-[\w-]{5,}|xapp-[\w-]{5,}"
-            r"|AIza[\w-]{30,}|npm_[A-Za-z0-9]{20,}"
-            # Neither side may be a token character, so each run is scanned once.
-            r"|(?<![_-])eyJ[A-Za-z0-9_-]{8,}+\.[A-Za-z0-9_-]++\.[A-Za-z0-9_-]*+"
-            r")"
-        ),
-        REDACTED,
-    ),
-    (re.compile(r"(?i)\b(bearer\s+|authorization:\s*basic\s+)[\w.~+/=-]+"), rf"\1{REDACTED}"),
-    (re.compile(rf"(:(?:\\?/){{2}}){_URL_PASSWORD}"), rf"\1{REDACTED}@"),
-    # Quotes are legal or tolerated in a password, so only "/" and space end it.
-    (re.compile(r"(:(?:\\?/){2})[^\s/]+@"), rf"\1{REDACTED}@"),
-    (re.compile(_NETRC), rf"\1{REDACTED}"),
-    (
-        re.compile(
-            rf"(?<!\S)(-u{_GAP}*+|-[A-Za-z]{{0,8}}[uU]{_GAP}++|--(?:proxy-)?user(?:=|{_GAP}){_GAP}*+)"
-            rf"""(?=[^\s:]*:|"[^":]*:|'[^':]*:){_VALUE}"""
-        ),
-        rf"\1{REDACTED}",
-    ),
-    (
-        re.compile(
-            r"(?i)((?:password|passwd|passphrase|pwd|token|secret"
-            r"|(?:api|access|private|functions?|subscription|master|client|signing|encryption|auth)[_-]?key)[\w-]{0,40}+"
-            r"|sshpass|_pass|(?<![\w.])_auth)"
-            rf"""(\\?["']?\s*+{_SUBSCRIPT}[=:]{{1,3}}+>?\s*){_VALUE}"""
-        ),
-        rf"\1\2{REDACTED}",
-    ),
-    (
-        re.compile(rf"(?i)(--?(?:password|passwd|token|api-?key|secret|access-?key){_GAP}++)(?!-){_VALUE}"),
-        rf"\1{REDACTED}",
-    ),
-    # Last, so that it cannot consume the label another pattern relies on.
-    (re.compile(_AUTHORIZATION), rf"\1\3\4{REDACTED}"),
-    # The patterns below run after the ones above, so they only ever hide more.
-    (re.compile(_COOKIE_HEADER), rf"\1{REDACTED}"),
-    (
-        re.compile(
-            rf"(?i)(\b(?:hooks\.slack\.com(?::\d{{1,5}})?{_SLASH}services"
-            rf"|discord(?:app)?\.com(?::\d{{1,5}})?{_SLASH}api{_SLASH}(?:v\d{{1,3}}{_SLASH})?webhooks){_SLASH})"
-            r"(?:[\w.~%+=:@-]|\\?/)++"
-        ),
-        rf"\1{REDACTED}",
-    ),
-    (
-        re.compile(
-            r"(?i)((?:[?&]|&amp;|\\u0026)(?:sig|signature|x-(?:amz|goog)-signature)\\?=)"
-            r"""(?:[^\s"'\\&#<>|;()]|\\[=+/%])++"""
-        ),
-        rf"\1{REDACTED}",
-    ),
-]
 
 
 def _strip_ansi(match: re.Match[str]) -> str:
@@ -182,208 +54,243 @@ def _strip_ansi(match: re.Match[str]) -> str:
     return _C1_CSI.sub("", match["body"])
 
 
-# Options such as -p and -b hold a secret only for certain commands, so a small
-# scan tracks which commands the current pipeline segment names.
-_ARGUMENT = r"""(?:"[^"]*+"|'[^']*+'|[^\s"'\\`;&|])++"""
-_SHELL_TOKEN = re.compile(
-    r"""(?P<skip>[,\[]\s*+"""  # A new line inside a list does not end it.
-    r"""|\\(?:\r\n|[^\w])|`\r?\n|[<>]&|&>|(?<=[a-z])'(?=(?:t|s|re|ll|ve|d|m)\b))"""  # Escapes, "2>&1", "don't".
-    r"""|(?P<quote>["'])"""
-    r"""|(?P<end>[;&|\n])"""
-    r"""|(?<![^\s"'])(?P<secret>--?(?i:password|passwd|passphrase|pass|passin|passout|token|api-?key|access-?key"""
-    r"""|secret(?:-?(?:string|binary|value|key))?)(?=[\s=\\`"'])|--(?:proxy-pass|(?:proxy-)?tlspassword)(?=[\s=\\`"']))"""
-    # Not a name given to an option, as in "docker run --name mysql -p 80:80".
-    r"""|(?<![\w.-])(?<!-[ugoU][ ])(?<!--(?:user|name)[ =])(?<!--group[ =])"""
-    r"""(?P<word>curl|docker|podman|login|mysql(?:dump|admin|show|check)?|mariadb(?:-dump)?|redis-cli|7z[az]?|(?:un)?zip|sshpass|ssh|scp|sftp|rsync|mkdir|aws|configure)(?:\.exe)?(?=["']?[\s\\`,])"""
-    r"""|(?<![^\s"'])(?P<password>-p)"""
-    r"""|(?<![^\s"'])(?P<user>-[aBfgGiIjJklLnNOqRsSvZ0-46#]{0,8}[uU]|--(?:proxy-)?user(?=[\s=\\`"']))"""
-    r"""|(?<![^\s"'])(?P<cert>-[aBfgGiIjJklLnNOqRsSvZ0-46#]{0,8}E|--(?:proxy-)?cert(?=[\s=\\`"']))"""
-    r"""|(?<![^\s"'])(?P<redis>-a)(?=[\s=\\`"'])"""
-    r"""|(?<![^\s"'])(?P<zip>-[A-OQ-Za-z]{0,8}P)"""
-    r"""|(?<![^\s"'])(?P<cookie>-[afgGijklLnNOqRsSv0-46#]{0,8}b|--cookie(?=[\s=\\`"']))"""
-    r"""|(?<![\w-])(?P<aws>aws_(?:secret_access_key|session_token)(?![\w-])["']?"""
-    # Options may stand between the name and the value. Flags take no argument.
-    rf"""(?:{_SPACE}++--(?:(?:debug|no-[\w-]++)(?![\w-])|[\w-]++(?:=|{_SPACE}++){_ARGUMENT}))*+)(?={_SPACE})""",
-    re.S,
+def _strip(text: str) -> str:
+    """Remove terminal control and known tokens, but keep new lines."""
+    text = _CONTROL.sub("", _ANSI.sub(_strip_ansi, text))
+    return _TOKEN.sub(HIDDEN, _SURROGATE.sub("\ufffd", text))
+
+
+def printable(text: str) -> str:
+    """Return text as one line. This hides known tokens only, so not for log text."""
+    return " ".join(_strip(text).split())
+
+
+# --- Paths --------------------------------------------------------------------
+
+_MAX_PATH = 4096
+
+_DRIVE = re.compile(r"[A-Za-z]:(?=[\\/])")
+_ENV = r"(?:\$(?i:env):)"
+_SEGMENT = re.compile(rf"{_ENV}?[\w.~$*{HIDDEN}-]*+")
+_NAME_SEGMENT = re.compile(rf"[\w.~$*{HIDDEN} ()\[\]{{}},#@+&'!%-]*+")
+
+
+def _clean_segments(path: str, segment: re.Pattern[str]) -> str:
+    drive = match[0] if (match := _DRIVE.match(path)) else ""
+    parts = re.split(r"([\\/])", path[len(drive) :])
+    return drive + "".join(part if part in ("/", "\\") or segment.fullmatch(part) else HIDDEN for part in parts)
+
+
+def clean_path(path: str, limit: int) -> str:
+    """Return a path taken from a tool call, without the parts that may not be a name."""
+    if len(path) > _MAX_PATH:
+        return HIDDEN
+    path = printable(path)
+    # Another colon means a link, "user:password" or "host:path", not a local file.
+    if ":" in re.sub(rf"\A(?:{_DRIVE.pattern}|{_ENV})", "", path):
+        return HIDDEN
+    return _truncate(_clean_segments(path, _SEGMENT), limit)
+
+
+def clean_name(name: str) -> str:
+    """Return the name of a scanned file, which may hold spaces and punctuation."""
+    return _clean_segments(printable(name), _NAME_SEGMENT)
+
+
+def _truncate(text: str, limit: int | None) -> str:
+    return text if limit is None or len(text) <= limit else text[: limit - 3] + "..."
+
+
+# --- Commands -----------------------------------------------------------------
+
+# The command that follows one of these is named by a later word.
+_WRAPPERS = set(
+    "sudo doas env nohup setsid command builtin exec time nice ionice stdbuf timeout xargs busybox"
+    " if then else elif do while until !".split()
 )
-# A shell word, by the quote that surrounds it. Quotes of the other kind, or the
-# escaped same kind, group text inside it. Closing quotes are optional: see _ANSI.
-_BARE = r"""|"(?=[\w$%/+])[^"]*+"?|'(?=[\w$%/+])[^']*+'?|[^\s"'\\;&|()<>]|\\\Z)++"""
-_WORDS = {
-    "": re.compile(r"""(?:"(?:[^"\\]|\\.)*+"?|'[^']*+'?|\\.""" + _BARE, re.S),
-    '"': re.compile(r"""(?:\\"(?:[^"\\]|\\[^"])*+(?:\\")?+|\\.|'[^'"]*+'?""" + _BARE, re.S),
-    "'": re.compile(r"""(?:'\\''[^']*+(?:'\\'')?+|"(?:[^"\\']|\\[^'])*+"?|\\[^']""" + _BARE, re.S),
-}
-_WORDS['\\"'] = _WORDS['"']
-_QUOTED = {
-    '"': re.compile(r'(?:[^"\\]|\\.)++', re.S),
-    '\\"': re.compile(r'(?:\\{3}"|[^"\\]|\\[^"])++'),
-    "\\'": re.compile(r"(?:\\{3}'|[^'\\]|\\[^'])++"),
-    # In code, \' does not end the string. In a shell it does, but the word goes on.
-    "'": re.compile(r"(?:[^']|(?<=\\)'(?=[^\s,;)\]]))++"),
-}
-_QUOTE = r"""(?:'\\''|\\?["'])"""
-_OPENED = re.compile(rf"{_QUOTE}\Z")
-_CLOSED = re.compile(_QUOTE)
-# The next string of a list such as ["-p", "value"], after the first closing quote.
-_ITEM = re.compile(
-    r"""\s*+,(?:\s|\\[nrt])*+[A-Za-z]{0,2}+(?:'\\''(?P<shell>[^']++)|"(?P<double>(?:[^"\\]|\\.)++)|'(?P<single>(?:[^'\\]|\\.)++)"""
-    r"""|\\"(?P<escaped>(?:\\{3}"|[^"\\]|\\[^"])++)|\\'(?P<escaped_single>(?:\\{3}'|[^'\\]|\\[^'])++)|`(?P<template>[^`]++))""",
-    re.S,
+_POWERSHELL = set(
+    "powershell pwsh iwr irm iex invoke-webrequest invoke-restmethod invoke-expression set-executionpolicy"
+    " set-content add-content get-content out-file new-item copy-item move-item remove-item tee-object"
+    " start-process select-string set-location get-childitem write-output write-host".split()
 )
-_LIST = re.compile(r"\s*+,")
-_GLUED = re.compile(r"(?!\\'')\S")
-_SEPARATOR = re.compile(rf"{_SPACE}*+=?+")
-_PORTS = re.compile(r"""["']?(?:[\d.]++:)?(?:[\d-]++:)?[\d-]++(?:/\w++)?["']?""")
-_SAME_COMMAND = {
-    "podman": "docker", "mysqldump": "mysql", "mysqladmin": "mysql", "mysqlshow": "mysql", "mysqlcheck": "mysql",
-    "mariadb": "mysql", "mariadb-dump": "mysql", "7za": "7z", "7zz": "7z", "unzip": "zip",
+_COMMANDS = _WRAPPERS | _POWERSHELL | set(
+    "sh bash zsh dash ksh ash fish cmd eval source . cd pushd popd set export unset alias"
+    " curl wget nc ncat netcat ssh scp sftp rsync sshpass git gh docker podman kubectl aws gcloud az"
+    " python python3 pypy py node nodejs bun deno tsx ts-node perl ruby php npm npx pnpm yarn pip pip3 uv poetry"
+    " pipenv pdm hatch cargo go make apt apt-get brew cat bat less more head tail tac nl strings xxd od hexdump"
+    " base64 openssl gpg cut sort uniq tr wc rev paste diff tar zip unzip gzip gunzip 7z 7za grep egrep fgrep rg awk"
+    " gawk sed jq find ls tree stat file cp mv ln rm mkdir rmdir touch install chmod chown tee dd echo printf pwd"
+    " date sleep seq yes true false test which whoami uname ps kill crontab systemctl service"
+    " mysql mysqldump mysqladmin mysqlshow mysqlcheck mariadb mariadb-dump psql pg_dump redis-cli sqlite3"
+    " gc sls type copy move start saps sc ac ni".split()
+)
+_SUBCOMMANDS = {
+    command: set(names.split())
+    for command, names in {
+        "git": "add am apply blame branch checkout cherry-pick clean clone commit config diff fetch grep init log merge"
+        " mv pull push rebase remote reset restore revert rm show stash status submodule switch tag worktree",
+        "gh": "api auth gist issue login pr release repo run secret view",
+        "docker": "build compose cp down exec images login logout logs ps pull push rm run stop tag up",
+        "kubectl": "apply config create delete describe exec get logs",
+        "aws": "configure create-secret get get-secret-value put-secret-value s3 secretsmanager set sts",
+        "npm": "ci config exec install login publish run test",
+        "pip": "download install uninstall",
+        "uv": "add pip run sync tool venv",
+        "openssl": "dgst enc genrsa pkcs12 pkey rand req rsa s_client x509",
+        "systemctl": "daemon-reload disable enable restart start status stop",
+    }.items()
+}
+_SUBCOMMANDS |= {"podman": _SUBCOMMANDS["docker"], "pip3": _SUBCOMMANDS["pip"]}
+_SUBCOMMANDS |= {"pnpm": _SUBCOMMANDS["npm"], "yarn": _SUBCOMMANDS["npm"]}
+
+# Short options that take no value. Any other letter ends a group such as "-sSLo",
+# and what is attached to it is a value.
+_SWITCHES = {
+    "curl": "fsSLkgGiIjlnNOqRvZ", "wget": "qcNSrv", "rm": "rRfiv", "cp": "rRafpv", "mv": "fv", "mkdir": "pv", "ls": "laAhRtr",
+    "chmod": "Rvf", "tar": "xzcvjJ", "bash": "exuli", "sh": "exuli", "zsh": "exuli", "git": "aqv", "grep": "inrRElvowqF",
+    "sudo": "nEHS", "docker": "itd", "podman": "itd", "ssh": "TtNnfqAC", "sed": "nEr", "tee": "ai", "echo": "ne",
 }  # fmt: skip
-# Not a password: the next option, or for some options the place to read it from.
-_NEXT_OPTION = re.compile("-")
-_OPENSSL_SOURCE = re.compile(r"""-|["'\\]{0,4}(?:(?:file|env|fd):|stdin\b)""")
-_AWS_FILE = re.compile(r"""-|["'\\]{0,4}fileb?://""")
-# The colon after a drive letter does not start a certificate password.
-_CERTIFICATE = re.compile(r"""["'\\]*+(?:[A-Za-z]:[\\/])?+[^:]*+""")
+# PowerShell never attaches a value without a colon, but only known names are shown.
+_POWERSHELL_OPTIONS = set(
+    "append body command credential destination encodedcommand executionpolicy file filepath force headers infile"
+    " itemtype literalpath method noprofile outfile path proxy recurse scope uri usebasicparsing value".split()
+)
+_PATH_OPTION = re.compile(r"-[A-Za-z]{0,8}[oO]|--output(?:-document|-dir)?|-(?i:outfile|infile|filepath|file|path|literalpath|destination)")
+
+_EXTENSION = (
+    r"\.(?:sh|bash|zsh|py|js|mjs|cjs|ts|json|jsonl|ya?ml|toml|ini|cfg|conf|txt|md|log|csv|xml|html|css|ps1|bat|cmd|exe"
+    r"|pem|key|crt|cer|zip|tar|gz|tgz|bz2|xz|7z|sql|db|rb|pl|php|go|rs|java|lock)"
+)
+_FILE_NAME = re.compile(rf"(?:[^\\/]*+[\\/])*+[\w.-]*{_EXTENSION}", re.I)
+_ROOTED = re.compile(
+    r"(?:~|\.{1,2}|[A-Za-z]:|\$HOME|(?i:\$env:(?:USERPROFILE|HOME|TEMP|APPDATA)))[\\/]"
+    r"|/(?:[c-f]/|(?:app|bin|boot|dev|etc|home|lib|media|mnt|opt|private|proc|root|run|sbin|srv|sys|tmp|usr|var"
+    r"|workspaces?|Applications|Library|Users|Volumes)(?:/|\Z))"
+)
+
+_HOST = r"(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|(?:[A-Za-z0-9-]{1,63}\.)++[A-Za-z]{2,24})"
+_URL = re.compile(
+    # Another "@" could make any part of the link a password, so then nothing matches.
+    rf"(?P<scheme>(?i:https?|ftp|wss?)://)(?P<user>[^/?#@]*+@)?(?P<host>{_HOST})(?P<rest>[:/?#][^@]*+)?"
+)
+
+_PIECE = re.compile(
+    r"(?P<space>(?:\s|[\\`]\r?\n)++)"
+    r"|(?P<redirect>(?:\d|&)?(?:<<<|<<-?|>>|<>|>\||[<>])(?!\()(?:&(?:\d|-)?)?)"
+    r"|(?P<operator>\|\||\|&|&&|;;|\$\(|[<>]\(|[|&;()`])"
+    # One shell word with its quoted parts. A missing closing quote is accepted,
+    # so that no text is scanned twice.
+    r"""|(?P<word>(?:[^\s\\"'`|&;<>()]|\\(?!\r?\n).|\\\Z|"(?:[^"\\]|\\.)*+"?|'[^']*+'?)++)""",
+    re.S,
+)
+_CONTINUED = re.compile(r"[\\`]\r?\n")
+_OPTION = re.compile(r"(--[a-z]+(?:-[a-z]+)*+)(=.*)?", re.S)
+_LETTERS = re.compile(r"-([A-Za-z]+)")
+_ASSIGNMENT = re.compile(r"\w+\+?=")
 
 
-def _not_a_secret(option: str) -> re.Pattern[str]:
-    """What a value of this option looks like when it is not the secret itself."""
-    if option.lower() in ("-pass", "-passin", "-passout"):
-        return _OPENSSL_SOURCE
-    return _AWS_FILE if option.startswith("--secret-") else _NEXT_OPTION
+def _is_path(word: str) -> bool:
+    """Whether a word is surely a file path, rather than a value with a slash or dot."""
+    if len(word) > _MAX_PATH or _clean_segments(word, _SEGMENT) != word:
+        return False
+    if _ROOTED.match(word) or _FILE_NAME.fullmatch(word):
+        return True
+    path = paths.normalize(word)
+    return paths.is_sensitive(path) or paths.persistence_kind(path) is not None
 
 
-def _redact_options(text: str) -> str:
-    """Redact cookies and passwords given as command options, in one pass."""
-    out: list[str] = []
-    copied = position = 0
-    names: set[str] = set()  # Commands named since the last separator.
-    # Open quotes (', " or \", each at most once) with the names set before them.
-    quotes: dict[str, set[str]] = {}
-    last_equals = text.rfind("=")
-    no_colon = 0  # Up to here, no value of a user or certificate option holds a password.
-    while token := _SHELL_TOKEN.search(text, position):
-        kind, position = token.lastgroup, token.end()
-        quote, mark = next(reversed(quotes), ""), token[0]
-        if quote == "'" and mark == "\\'":  # No escapes in single quotes.
-            kind, mark = "quote", "'"
-        opened = None
-        whole = False  # Whether quotes surround just this word or option.
-        if kind not in ("skip", "quote", "end", "aws"):
-            opened = _OPENED.search(text, max(token.start() - 4, 0), token.start())
-            if opened and text.startswith(opened[0], position):
-                whole, position = True, position + len(opened[0])
-                if quote == opened[0]:  # Its quotes change nothing, so treat it as unquoted.
-                    names = quotes.popitem()[1]
-                    quote = next(reversed(quotes), "")
-        if kind == "quote" or (mark == '\\"' and '"' in quotes):
-            if mark not in quotes:
-                quotes[mark] = set(names)
-                continue
-            while mark in quotes:  # Closing a quote also closes those inside it.
-                names |= quotes.popitem()[1]
-        elif kind == "end":
-            # A separator inside a quoted argument does not end the outer command.
-            names = set(quotes[quote]) if quote else set()
-        elif kind == "word":
-            word = _SAME_COMMAND.get(token["word"], token["word"])
-            if word in ("login", "configure"):
-                parent = "docker" if word == "login" else "aws"
-                if parent in names:
-                    names.add(word)
-            else:
-                names.add(word)
-                if word in ("ssh", "scp", "sftp", "rsync"):
-                    names.discard("sshpass")
-                elif word == "mkdir":
-                    names = {word}
-        elif kind != "skip":
-            if kind == "password":
-                wanted = not names.isdisjoint(("login", "mysql", "sshpass", "7z"))
-            elif kind == "secret":
-                wanted = True
-            elif kind == "redis":
-                wanted = "redis-cli" in names
-            elif kind == "zip":
-                wanted = "zip" in names
-            elif kind == "cert":
-                wanted = ("curl" in names or mark.startswith("--")) and position >= no_colon
-            elif kind == "cookie":
-                # A value without "=" is a file name.
-                wanted = ("curl" in names or token[0] == "--cookie") and position <= last_equals
-            elif kind == "user":
-                wanted = ("curl" in names or token[0] == "--proxy-user") and position >= no_colon
-            else:
-                wanted = "configure" in names
-            if not wanted:
-                continue
-            if whole and _LIST.match(text, position):
-                item = _ITEM.match(text, position)
-                if item is None:  # Not a string, such as a variable.
-                    continue
-                start, end = item.span(item.lastgroup)
-                if kind == "secret" and _not_a_secret(mark).match(text, start):
-                    continue
-                closed = _CLOSED.match(text, end)
-                resume = closed.end() if closed else end
-            else:
-                start = _SEPARATOR.match(text, position).end()
-                if kind == "secret" and _not_a_secret(mark).match(text, start):
-                    continue
-                pattern = _WORDS[quote]
-                if quote and not whole and text.endswith(quote, 0, token.start()):  # As in "-pvalue".
-                    pattern = _QUOTED[quote]
-                elif kind not in ("password", "cookie") and opened and not whole:  # The same, where an escape or apostrophe hid the open quote.
-                    pattern = _QUOTED.get(opened[0], _QUOTED["'"])
-                elif quote and text.startswith(quote, start) and _GLUED.match(text, start + len(quote)):
-                    pattern = _WORDS[""]  # Not a closing quote: an earlier one was unbalanced.
-                value = pattern.match(text, start)
-                if value is None:
-                    continue
-                end = resume = value.end()
-            value = text[start:end]
-            if kind == "cookie":
-                keep = "=" not in value and (token[0] == "--cookie" or text[start - 1] != "=")
-            elif kind == "user":
-                keep = ":" not in value  # Just a name.
-                if keep:
-                    no_colon = end
-            elif kind == "cert":
-                keep = _CERTIFICATE.fullmatch(value) is not None
-                if keep:
-                    no_colon = end
-            elif kind == "password" and names.isdisjoint(("login", "sshpass")):
-                # "mysql -p -e x" has no value; "ssh mysql -p 22" is a port.
-                spaced = start > position
-                remote = not names.isdisjoint(("docker", "ssh"))
-                keep = (spaced and value.startswith("-")) or (
-                    remote and (spaced or ":" in value) and _PORTS.fullmatch(value) is not None
-                )
-            else:
-                keep = False
-            if not keep:
-                out += (text[copied:start], REDACTED)
-                copied = end
-                if kind == "password":
-                    names.discard("sshpass")
-            if not keep or kind == "cookie":
-                position = resume  # Never scan a value twice.
-    return "".join(out) + text[copied:]
+def _location(word: str) -> str | None:
+    """Show a link as its host, and a file path as it is. None if it is neither."""
+    if url := _URL.fullmatch(word):
+        rest = url["rest"] or ""
+        return url["scheme"] + (f"{HIDDEN}@" if url["user"] else "") + url["host"] + rest[:1] + (HIDDEN if rest[1:] else "")
+    return word if _is_path(word) else None
+
+
+class _Command:
+    """Reads the words of one command, to know what each may be."""
+
+    def __init__(self) -> None:
+        self.name: str | None = None  # None until the command is named.
+        self.subcommands: set[str] = set()
+        self.switches = ""
+        self.value = False  # The next word may be the value of an option.
+
+    def show(self, word: str) -> str:
+        """Return the part of a word that is safe to show."""
+        after_option, self.value = self.value, False
+        if word in ("-", "--"):
+            return word
+        if word.lstrip("\"'\\").startswith("-"):
+            return self.option(word, after_option)
+        if after_option:
+            return url if "://" in word and (url := _location(word)) else HIDDEN
+        if self.name is None:
+            return self.command(word)
+        if word in self.subcommands:
+            return word
+        self.subcommands = set()
+        return _location(word) or HIDDEN
+
+    def command(self, word: str) -> str:
+        name = re.split(r"[\\/]", word)[-1].lower().removesuffix(".exe")
+        self.switches = _SWITCHES.get(name, "")
+        if name in _WRAPPERS or word.isdigit() or _ASSIGNMENT.match(word):
+            return word if word in _WRAPPERS else _location(word) or HIDDEN
+        self.name = name
+        self.subcommands = _SUBCOMMANDS.get(name, set())
+        return word if word.lower().removesuffix(".exe") in _COMMANDS else _location(word) or HIDDEN
+
+    def option(self, word: str, after_option: bool) -> str:
+        """Show the name of an option. Its value is attached, or may be the next word."""
+        self.value = True
+        if long := _OPTION.fullmatch(word):
+            self.value = not long[2]
+            return long[1] + (f"={HIDDEN}" if long[2] else "")
+        letters = _LETTERS.match(word)
+        if letters is None:
+            return HIDDEN
+        if self.name in _POWERSHELL and letters[1].lower() in _POWERSHELL_OPTIONS:
+            attached = word[letters.end() :]
+            if attached[:1] in ("", ":"):
+                return letters[0] + (f":{HIDDEN}" if attached else "")
+        shown = next((i for i, letter in enumerate(letters[1], 1) if letter not in self.switches), len(letters[1]))
+        self.value = letters[1][shown - 1] not in self.switches
+        if word == word[: shown + 1]:
+            return word
+        # After another option, this may just as well be a value that starts with "-".
+        return HIDDEN if after_option else word[: shown + 1] + HIDDEN
 
 
 def clean(text: str, limit: int | None = None) -> str:
-    """Return text as one printable line, redacted first and truncated last."""
-    if limit is not None:
-        # Bounds work on huge input, far enough past the limit not to expose a
-        # half-cut secret in the visible part.
-        text = text[: limit * 80]
-    text = _CONTROL.sub("", _ANSI.sub(_strip_ansi, text))
-    text = _SURROGATE.sub("\ufffd", text)
-    for pattern, replacement in _SECRETS:
-        text = pattern.sub(replacement, text)
-    text = _redact_options(text)
-    text = " ".join(text.split())
-    if limit is not None and len(text) > limit:
-        text = text[: limit - 3] + "..."
-    return text
+    """Return a shell command as one printable line that shows only harmless parts."""
+    if limit is not None and len(text) > limit * 80:
+        # Bounds work on huge input. The last word may be cut, so it is dropped.
+        text = "".join(text[: limit * 80].rpartition(" ")[:2]) or HIDDEN
+    text = _strip(text)
+    out: list[str] = []
+    command = _Command()
+    file_next = False  # The next word names a file.
+    hidden = False  # Hidden words in a row are shown as one.
+    for piece in _PIECE.finditer(text):
+        kind, raw = piece.lastgroup, piece[0]
+        if kind == "word":
+            shown = (_location(raw) or HIDDEN) if file_next else command.show(raw)
+            file_next = command.value and _PATH_OPTION.fullmatch(shown) is not None
+            if file_next:
+                command.value = False
+            if shown != HIDDEN or not hidden:
+                out.append(shown)
+            hidden = shown == HIDDEN
+        elif kind == "redirect":
+            out.append(raw)
+            hidden, file_next = False, re.search(r"&[\d-]\Z", raw) is None
+        elif kind == "operator":
+            out.append(raw)
+            command, hidden, file_next = _Command(), False, False
+        else:
+            if "\n" in _CONTINUED.sub("", raw):
+                command, file_next = _Command(), False
+            if out[-1:] != [" "]:
+                out.append(" ")
+    return _truncate("".join(out).strip(), limit)

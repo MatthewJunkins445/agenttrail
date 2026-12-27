@@ -9,7 +9,7 @@ from typing import Any
 
 from agenttrail import __version__
 from agenttrail.loader import LogWarning
-from agenttrail.sanitize import clean
+from agenttrail.sanitize import clean_name
 from agenttrail.scanner import Report
 
 SEVERITIES = ("critical", "high", "medium", "low")
@@ -47,7 +47,7 @@ def to_json(report: Report) -> str:
         "schema_version": 1,
         "tool": "agenttrail",
         "version": __version__,
-        "target": clean(report.target),
+        "target": clean_name(report.target),
         "summary": {
             "files_scanned": report.files_scanned,
             "files_skipped": report.files_skipped,
@@ -76,7 +76,7 @@ def to_json(report: Report) -> str:
         "warnings": [
             {
                 "kind": warning.kind,
-                "file": clean(warning.file),
+                "file": clean_name(warning.file),
                 "count": warning.count,
                 "first_lines": warning.lines,
                 "message": _WARNING_TEXT[warning.kind],
@@ -89,7 +89,7 @@ def to_json(report: Report) -> str:
 
 def to_text(report: Report) -> str:
     out = [
-        f"AgentTrail {__version__} - {clean(report.target)}",
+        f"AgentTrail {__version__} - {clean_name(report.target)}",
         f"Files scanned: {report.files_scanned}, skipped: {report.files_skipped}"
         f" | Tool calls: {report.events} | Lines skipped: {report.lines_skipped}",
         "",
@@ -122,4 +122,4 @@ def _warning_line(warning: LogWarning) -> str:
         more = ", ..." if warning.count > len(warning.lines) else ""
         where = f" (line {', '.join(map(str, warning.lines))}{more})"
     text = _WARNING_TEXT[warning.kind]
-    return f"{clean(warning.file)}: {warning.kind} x{warning.count}: {text}{where}"
+    return f"{clean_name(warning.file)}: {warning.kind} x{warning.count}: {text}{where}"

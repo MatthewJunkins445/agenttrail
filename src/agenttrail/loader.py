@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from agenttrail.sanitize import clean_name
+
 DEFAULT_MAX_LINE_BYTES = 1 << 20
 DEFAULT_MAX_FILE_BYTES = 50 << 20
 
@@ -69,10 +71,10 @@ def discover(target: str, warnings: Warnings) -> list[tuple[Path, str]]:
         root = Path(target).resolve(strict=True)
         mode = root.stat().st_mode
     except (OSError, RuntimeError, ValueError) as error:
-        raise TargetError(f"cannot read target: {target}") from error
+        raise TargetError(f"cannot read target: {clean_name(os.fspath(target))}") from error
     if not stat.S_ISDIR(mode):
         if root.suffix.lower() != ".jsonl":
-            raise TargetError(f"target is not a .jsonl file or a directory: {target}")
+            raise TargetError(f"target is not a .jsonl file or a directory: {clean_name(os.fspath(target))}")
         return [(root, Path(target).name)]
 
     found: set[Path] = set()
@@ -84,7 +86,7 @@ def discover(target: str, warnings: Warnings) -> list[tuple[Path, str]]:
                 names = [entry.name for entry in entries]
         except OSError as error:
             if directory == root:
-                raise TargetError(f"cannot read target: {target}") from error
+                raise TargetError(f"cannot read target: {clean_name(os.fspath(target))}") from error
             warnings.add("unreadable-directory", _label(directory, root))
             continue
         for name in names:

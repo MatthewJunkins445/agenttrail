@@ -32,6 +32,7 @@ class Action:
     kind: str
     value: str
     excerpt: str
+    from_file_tool: bool = False  # The excerpt is a file path, not a shell command.
 
 
 def actions_for(event: Event) -> tuple[list[Action], bool]:
@@ -79,7 +80,7 @@ def _file_tool_actions(tool: str, arguments: dict[str, Any]) -> list[Action]:
     path = next((p for k in _PATH_KEYS if isinstance(p := arguments.get(k), str) and p), None)
     if path is None:
         return []
-    return [Action(kind, paths.normalize(path), f"file_path={path}"[:MAX_EXCERPT])]
+    return [Action(kind, paths.normalize(path), path[:MAX_EXCERPT], from_file_tool=True)]
 
 
 # --- Shell commands ----------------------------------------------------------
