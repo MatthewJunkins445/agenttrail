@@ -73,6 +73,15 @@ _DRIVE = re.compile(r"[A-Za-z]:(?=[\\/])")
 _ENV = r"(?:\$(?i:env):)"
 _SEGMENT = re.compile(rf"{_ENV}?[\w.~$*{HIDDEN}-]*+")
 _NAME_SEGMENT = re.compile(rf"[\w.~$*{HIDDEN} ()\[\]{{}},#@+&'!%-]*+")
+# A path that starts with a host name, such as "example.com/a.sh", is a link without
+# its scheme. A local directory with such a name looks the same, so it counts as one too.
+_BARE_LINK = re.compile(
+    r"(?:[\\/]{2,}+)?(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|[^\\/.~][^\\/]*\.[^\W\d_][\w-]++\.?)[\\/](?=.)", re.I
+)
+
+
+def _hide_link_path(path: str) -> str:
+    return link[0] + HIDDEN if (link := _BARE_LINK.match(path)) else path
 
 
 def _clean_segments(path: str, segment: re.Pattern[str]) -> str:
@@ -89,7 +98,7 @@ def clean_path(path: str, limit: int) -> str:
     # Another colon means a link, "user:password" or "host:path", not a local file.
     if ":" in re.sub(rf"\A(?:{_DRIVE.pattern}|{_ENV})", "", path):
         return HIDDEN
-    return _truncate(_clean_segments(path, _SEGMENT), limit)
+    return _truncate(_hide_link_path(_clean_segments(path, _SEGMENT)), limit)
 
 
 def clean_name(name: str) -> str:
@@ -204,7 +213,7 @@ def _location(word: str) -> str | None:
     if url := _URL.fullmatch(word):
         rest = url["rest"] or ""
         return url["scheme"] + (f"{HIDDEN}@" if url["user"] else "") + url["host"] + rest[:1] + (HIDDEN if rest[1:] else "")
-    return word if _is_path(word) else None
+    return _hide_link_path(word) if _is_path(word) else None
 
 
 class _Command:

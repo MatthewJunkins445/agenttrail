@@ -452,11 +452,11 @@ class _Walker:
         return path != "-" and normalized not in self.written and not _STDIN_ALIAS.fullmatch(normalized)
 
     def emit(self, kind: str, value: str) -> None:
-        if kind in ("write", "fetch"):
-            self.written.add(value)
         if len(self.actions) >= MAX_ACTIONS:
             self.budget.exhausted = True
             return
+        if kind in ("write", "fetch"):
+            self.written.add(value)
         action = Action(kind, value, self.excerpt)
         if not self.actions or self.actions[-1] != action:
             self.actions.append(action)
@@ -716,6 +716,8 @@ class _Walker:
         if rerouted or not all(map(_is_loopback, urls)):
             self.emit("send", name)
         for output in outputs:
+            if directory and not self.budget.join(len(directory)):
+                break
             if output not in _NULL_FILES:
                 self.path("fetch", directory + output)
 
@@ -735,7 +737,7 @@ class _Walker:
         }.get(name, "wpsXxeciqIOTPGgmM")  # fmt: skip
         positionals = [w.text for w in _options(args, short)[1]]
         if name in ("scp", "rsync"):
-            remote = [p for p in positionals if ":" in p and not re.match(r"[A-Za-z]:[\\/]", p)]
+            remote = {p for p in positionals if ":" in p and not re.match(r"[A-Za-z]:[\\/]", p)}
             if not remote:
                 return
             for source in positionals[:-1]:

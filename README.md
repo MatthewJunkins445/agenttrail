@@ -96,7 +96,7 @@ messages show only these parts, and replace everything else with `…`:
 - names of common commands, and common subcommands such as `git commit`
 - option names
 - hosts of `http`, `https`, `ftp`, `ws` and `wss` links
-- file paths
+- file paths, but only the host if they start with one, such as `example.com/a.sh`
 - shell operators
 
 | In the log | In the output |

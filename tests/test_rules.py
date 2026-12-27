@@ -570,7 +570,10 @@ def same_file(a, b):
 
 
 def test_at005_lookup_matches_a_pairwise_comparison():
-    """Compare the lookup with a plain pairwise search on random path spellings."""
+    """Compare the lookup with a plain pairwise search on random path spellings.
+
+    No name looks like a host, because messages hide the path after a host.
+    """
     rng = random.Random(5)
     names = ["", "/", "~", "..", "~/a", "../a", "../../b/a", "~/../a", "~u/a", "$X/a", "//a", "a"]
     for _ in range(400):
@@ -578,7 +581,7 @@ def test_at005_lookup_matches_a_pairwise_comparison():
         for index in range(rng.randint(2, 16)):
             actions = []
             for _ in range(rng.randint(0, 6)):
-                parts = "/".join(rng.choices(["a", "b", "A", "c.sh"], k=rng.randint(1, 3)))
+                parts = "/".join(rng.choices(["a", "b", "A", "c-sh"], k=rng.randint(1, 3)))
                 path = rng.choice(["", "", "/", "/r/", "~/", "../", "../../"]) + parts
                 path = rng.choice(names) if rng.random() < 0.15 else path
                 actions.append(Action(rng.choice(["fetch", "mark", "run"]), path, "x"))
