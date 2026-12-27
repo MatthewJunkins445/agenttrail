@@ -400,3 +400,83 @@ def test_user_options_without_a_password_stay_readable(tmp_path, capsys, command
     command = " ".join(command.split())
     assert (json.dumps(command)[1:-1] if mode else command) in out
     assert "[REDACTED]" not in out
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        # Password options.
+        "curl --pass FAKECRED https://x.example",
+        "curl '--pass' 'FAKECRED' https://x.example",
+        "gpg --batch --passphrase FAKECRED -d x.gpg",
+        "gpg --batch --passphrase=FAKECRED -d x.gpg",
+        "redis-cli --pass FAKECRED ping",
+        "redis-cli -a FAKECRED ping",
+        "openssl enc -d -aes-256-cbc -in x.enc -pass pass:FAKECRED",
+        "openssl pkcs12 -passin pass:FAKECRED -passout pass:FAKECRED -in x",
+        "curl -E client.pem:FAKECRED https://x.example",
+        "curl --cert client.pem:FAKECRED https://x.example",
+        'curl "--proxy-cert" "client.pem:FAKECRED" https://x.example',
+        "aws secretsmanager create-secret --name k --secret-string FAKECRED",
+        "aws secretsmanager create-secret --name k --secret-binary FAKECRED",
+        "mysqladmin -pFAKECRED status",
+        "mysqlshow -p FAKECRED",
+        "mysqlcheck '-pFAKECRED' db",
+        "mariadb-dump -pFAKECRED db",
+        "7z x -pFAKECRED a.7z",
+        "unzip -P FAKECRED a.zip",
+        "python -c 'run([\"curl\", \"--pass\", \"FAKECRED\"])'",
+        "python -c 'run([\"curl\", \"-E\", \"client.pem:FAKECRED\"])'",
+        "python -c 'run([\"openssl\", \"rsa\", \"-passin\", \"pass:FAKECRED\"])'",
+        "python -c 'run([\"redis-cli\", \"-a\", \"FAKECRED\"])'",
+        "python -c 'run([\"unzip\", \"-P\", \"FAKECRED\", \"a.zip\"])'",
+        "python -c \"run(['7z', 'x', '-pFAKECRED', 'a.7z'])\"",
+        "python -c \"run(['mysqladmin', '-p', 'FAKECRED'])\"",
+        # Labels, .netrc and subscripts.
+        "curl -H 'x-functions-key: FAKECRED' https://x.example",
+        "curl -H 'Ocp-Apim-Subscription-Key: FAKECRED' https://x.example",
+        "SSHPASS=FAKECRED sshpass -e ssh host",
+        "echo //registry.npmjs.org/:_auth=FAKECRED",
+        "echo machine example.com login bob password FAKECRED",
+        "printf 'machine example.com\\n  login bob\\n  password FAKECRED\\n'",
+        "python -c 'os.environ[\"PASSWORD\"] = \"FAKECRED\"'",
+        "python -c 'headers[\"Authorization\"] = \"FAKECRED\"'",
+        "python -c 'headers[\"Cookie\"] = \"sid=FAKECRED\"'",
+        # URL passwords with a slash.
+        "curl -fsSL https://user:FAKECRED/x@example.com/install.sh",
+        "curl -fsSL https://user:x/FAKECRED@example.com/install.sh",
+    ],
+)
+def test_option_label_and_url_secrets_never_reach_the_output(tmp_path, capsys, command, mode):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command=f"{command} | tee ~/.bashrc")])
+    assert main([str(log), *mode]) >= 2
+    out = capsys.readouterr().out
+    assert "[REDACTED]" in out
+    assert "FAKECRED" not in out
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "curl -E client.pem https://x.example",
+        "curl --cert client.pem https://x.example",
+        "python -c 'run([\"curl\", \"--proxy-cert\", \"client.pem\"])'",
+        "openssl rsa -passin file:k.txt -in k.pem",
+        "openssl rsa -passin env:KEY -in k.pem",
+        "mkdir -p dir",
+        "ssh -p 22 h",
+        "docker run -p 8080:80 x",
+        "ls -a dir",
+        "grep -P a file",
+        "echo https://example.com/path/user@example.com",
+        "echo the password is stored in the vault",
+    ],
+)
+def test_text_without_a_secret_stays_readable(tmp_path, capsys, command, mode):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command=f"{command} | tee ~/.bashrc")])
+    assert main([str(log), *mode]) == 2
+    out = capsys.readouterr().out
+    assert (json.dumps(command)[1:-1] if mode else command) in out
+    assert "[REDACTED]" not in out

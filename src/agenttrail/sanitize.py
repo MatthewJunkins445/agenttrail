@@ -25,11 +25,14 @@ _VALUE = r"""(?:"(?:[^"\\]|\\.)*+"?|'[^']*+'?|[^\s"'&;|)}])++"""
 # Whitespace between an option and its value, including a continued line.
 _GAP = r"(?:\s|[\\`](?=\s))"
 
+# What follows a quoted name in a subscript assignment, such as h["name"] = "...".
+_SUBSCRIPT = r"(?:\]\s*+)?+"
+
 # An Authorization header in any spelling: a plain header, JSON (also escaped),
 # a dict or hashtable entry, or a ("Authorization", "...") argument pair. A known
 # scheme name stays readable. After any other text the whole value is dropped,
 # because its first word may itself be the secret.
-_AUTH_NEXT = r"""(?!authorization[\\`]*+(?:["']?\s*+[:=]|["']\s*+,))"""  # Never swallow another header's label.
+_AUTH_NEXT = rf"""(?!authorization[\\`]*+(?:["']?\s*+{_SUBSCRIPT}[:=]|["']\s*+,))"""  # Never swallow another header's label.
 _AUTH_PARAM = rf"""[\w-]+=(?:[\\`]*"[^"\\`]*+[\\`]*"|(?:{_AUTH_NEXT}[^\s,"'\\`])*+)"""
 _AUTH_WORD = rf"""(?:{_AUTH_NEXT}[^\s"'\\`])"""
 _AUTH_REST = r"""(?:[^"'\\`\r\n]|[\\`](?=[ \t]))++"""
@@ -44,7 +47,7 @@ _AUTH_BARE = (
 _AUTHORIZATION = (
     # The group "open" marks a header inside quotes, which runs to the closing one.
     r"""(?i)((?:(?P<open>["'][\w-]{0,40}?)authorization\s*+[:=]>?"""
-    r"""|authorization(?:[\\`]*["']?\s*+[:=]>?|[\\`]*["']\s*+,))[\s\\`]*+["']?)"""
+    rf"""|authorization(?:[\\`]*["']?\s*+{_SUBSCRIPT}[:=]>?|[\\`]*["']\s*+,))[\s\\`]*+["']?)"""
     rf"(?:((?:digest|oauth|hawk|signature|aws4-[\w-]+){_GAP}++)"
     rf"{_AUTH_PARAM}(?:[,\s]++{_AUTH_PARAM})*+"
     rf"|((?:basic|bearer|token|api-?key|key|jwt|negotiate|ntlm){_GAP}++){_AUTH_WORD}++{_AUTH_LIST}"
@@ -66,10 +69,10 @@ _COOKIE_QUOTED = (
 )
 _COOKIE_HEADER = (
     r"(?i)("
-    rf"""(?:\\["']{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}[\\`]*+["']?\s*+(?:=>?|:(?!:)|,)\s*+\\["'])"""
+    rf"""(?:\\["']{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}[\\`]*+["']?\s*+{_SUBSCRIPT}(?:=>?|:(?!:)|,)\s*+\\["'])"""
     r"""(?=(?P<escaped>[^"'\\\r\n]))"""
-    rf"""|(?:"{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}["']?\s*+(?:=>?|:(?!:)|,)\s*+")(?=(?P<double>[^"\r\n]))"""
-    rf"""|(?:'{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}["']?\s*+(?:=>?|:(?!:)|,)\s*+')(?=(?P<single>[^'\r\n]))"""
+    rf"""|(?:"{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}["']?\s*+{_SUBSCRIPT}(?:=>?|:(?!:)|,)\s*+")(?=(?P<double>[^"\r\n]))"""
+    rf"""|(?:'{_COOKIE_LABEL}{_COOKIE_COLON}|(?<![\w-]){_COOKIE_LABEL}["']?\s*+{_SUBSCRIPT}(?:=>?|:(?!:)|,)\s*+')(?=(?P<single>[^'\r\n]))"""
     rf"""|(?<![\w-]){_COOKIE_LABEL}:(?!:){_SPACE}*+)"""
     r"""(?(escaped)(?:[^"'\\\r\n]|\\(?!["']))++"""
     r"""|(?(double)(?:[^"\\\r\n]|\\.|(?<==)"[\w.~%+/=-]++")++"""
@@ -79,6 +82,28 @@ _COOKIE_HEADER = (
 )
 
 _SLASH = r"(?:\\?/|%2F){1,4}+"
+
+# A user name, then a password that may hold "/" and "@". It ends at an "@" that a
+# host seems to follow, or else at the last one. A number and "/" is a port. The
+# password cannot hold "://", so no text is scanned from two links.
+_URL_CHARACTER = r"""(?:[^\s@:"']|:(?!(?:\\?/){2})|["'](?![,:;)\]}>&|]))"""
+_URL_PASSWORD = (
+    r"[^\s/:@]*+:(?!\d{1,5}+\\?/)"
+    rf"{_URL_CHARACTER}++(?:@(?!(?:[\w-]++\.|localhost\b|\[)){_URL_CHARACTER}*+(?=@))*+@"
+)
+
+# "password" in a .netrc file, after "machine" or "login" and their values. Prose
+# has these words too, so "machine" needs a login or a host name with a dot, and
+# "login" alone must start a line or string. New lines may be escaped.
+_NET_GAP = r"(?:\s|\\[nrt])++"
+_NET_WORD = r"(?:[^\s\\]|\\(?![nrt]))++"
+_NET_LOGIN = rf"(?:{_NET_GAP}(?:login|account){_NET_GAP}{_NET_WORD})"
+_NETRC = (
+    rf"((?:(?<![\w-])(?:(?:machine{_NET_GAP}{_NET_WORD}|default){_NET_LOGIN}++|machine{_NET_GAP}(?=[^\s.]*+\.){_NET_WORD})"
+    rf"""|(?:\A|[\n"'`]|\\n)[ \t]*+login{_NET_GAP}{_NET_WORD}(?:{_NET_GAP}account{_NET_GAP}{_NET_WORD})?+)"""
+    rf"{_NET_GAP}password{_NET_GAP})"
+    r"""(?:"(?:[^"\\]|\\.)++"|(?:[^\s"'\\]|\\(?![nrt"'])|\\?["'](?=[\w$%+/=.!@#-]))++)"""
+)
 
 _SECRETS: list[tuple[re.Pattern[str], str]] = [
     (
@@ -100,8 +125,10 @@ _SECRETS: list[tuple[re.Pattern[str], str]] = [
         REDACTED,
     ),
     (re.compile(r"(?i)\b(bearer\s+|authorization:\s*basic\s+)[\w.~+/=-]+"), rf"\1{REDACTED}"),
+    (re.compile(rf"(:(?:\\?/){{2}}){_URL_PASSWORD}"), rf"\1{REDACTED}@"),
     # Quotes are legal or tolerated in a password, so only "/" and space end it.
     (re.compile(r"(:(?:\\?/){2})[^\s/]+@"), rf"\1{REDACTED}@"),
+    (re.compile(_NETRC), rf"\1{REDACTED}"),
     (
         re.compile(
             rf"(?<!\S)(-u{_GAP}*+|-[A-Za-z]{{0,8}}[uU]{_GAP}++|--(?:proxy-)?user(?:=|{_GAP}){_GAP}*+)"
@@ -111,9 +138,10 @@ _SECRETS: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"(?i)((?:password|passwd|passphrase|pwd|token|api[_-]?key|access[_-]?key|private[_-]?key|secret)"
-            r"[\w-]{0,40}+)"
-            rf"""(\\?["']?\s*[=:]\s*){_VALUE}"""
+            r"(?i)((?:password|passwd|passphrase|pwd|token|secret"
+            r"|(?:api|access|private|functions?|subscription|master|client|signing|encryption|auth)[_-]?key)[\w-]{0,40}+"
+            r"|sshpass|_pass|(?<![\w.])_auth)"
+            rf"""(\\?["']?\s*+{_SUBSCRIPT}[=:]{{1,3}}+>?\s*){_VALUE}"""
         ),
         rf"\1\2{REDACTED}",
     ),
@@ -162,11 +190,16 @@ _SHELL_TOKEN = re.compile(
     r"""|\\(?:\r\n|[^\w])|`\r?\n|[<>]&|&>|(?<=[a-z])'(?=(?:t|s|re|ll|ve|d|m)\b))"""  # Escapes, "2>&1", "don't".
     r"""|(?P<quote>["'])"""
     r"""|(?P<end>[;&|\n])"""
+    r"""|(?<![^\s"'])(?P<secret>--?(?i:password|passwd|passphrase|pass|passin|passout|token|api-?key|access-?key"""
+    r"""|secret(?:-?(?:string|binary|value|key))?)(?=[\s=\\`"'])|--(?:proxy-pass|(?:proxy-)?tlspassword)(?=[\s=\\`"']))"""
     # Not a name given to an option, as in "docker run --name mysql -p 80:80".
     r"""|(?<![\w.-])(?<!-[ugoU][ ])(?<!--(?:user|name)[ =])(?<!--group[ =])"""
-    r"""(?P<word>curl|docker|podman|login|mysql|mysqldump|mariadb|sshpass|ssh|scp|sftp|rsync|mkdir|aws|configure)(?:\.exe)?(?=["']?[\s\\`,])"""
+    r"""(?P<word>curl|docker|podman|login|mysql(?:dump|admin|show|check)?|mariadb(?:-dump)?|redis-cli|7z[az]?|(?:un)?zip|sshpass|ssh|scp|sftp|rsync|mkdir|aws|configure)(?:\.exe)?(?=["']?[\s\\`,])"""
     r"""|(?<![^\s"'])(?P<password>-p)"""
     r"""|(?<![^\s"'])(?P<user>-[aBfgGiIjJklLnNOqRsSvZ0-46#]{0,8}[uU]|--(?:proxy-)?user(?=[\s=\\`"']))"""
+    r"""|(?<![^\s"'])(?P<cert>-[aBfgGiIjJklLnNOqRsSvZ0-46#]{0,8}E|--(?:proxy-)?cert(?=[\s=\\`"']))"""
+    r"""|(?<![^\s"'])(?P<redis>-a)(?=[\s=\\`"'])"""
+    r"""|(?<![^\s"'])(?P<zip>-[A-OQ-Za-z]{0,8}P)"""
     r"""|(?<![^\s"'])(?P<cookie>-[afgGijklLnNOqRsSv0-46#]{0,8}b|--cookie(?=[\s=\\`"']))"""
     r"""|(?<![\w-])(?P<aws>aws_(?:secret_access_key|session_token)(?![\w-])["']?"""
     # Options may stand between the name and the value. Flags take no argument.
@@ -202,7 +235,23 @@ _LIST = re.compile(r"\s*+,")
 _GLUED = re.compile(r"(?!\\'')\S")
 _SEPARATOR = re.compile(rf"{_SPACE}*+=?+")
 _PORTS = re.compile(r"""["']?(?:[\d.]++:)?(?:[\d-]++:)?[\d-]++(?:/\w++)?["']?""")
-_SAME_COMMAND = {"podman": "docker", "mysqldump": "mysql", "mariadb": "mysql"}
+_SAME_COMMAND = {
+    "podman": "docker", "mysqldump": "mysql", "mysqladmin": "mysql", "mysqlshow": "mysql", "mysqlcheck": "mysql",
+    "mariadb": "mysql", "mariadb-dump": "mysql", "7za": "7z", "7zz": "7z", "unzip": "zip",
+}  # fmt: skip
+# Not a password: the next option, or for some options the place to read it from.
+_NEXT_OPTION = re.compile("-")
+_OPENSSL_SOURCE = re.compile(r"""-|["'\\]{0,4}(?:(?:file|env|fd):|stdin\b)""")
+_AWS_FILE = re.compile(r"""-|["'\\]{0,4}fileb?://""")
+# The colon after a drive letter does not start a certificate password.
+_CERTIFICATE = re.compile(r"""["'\\]*+(?:[A-Za-z]:[\\/])?+[^:]*+""")
+
+
+def _not_a_secret(option: str) -> re.Pattern[str]:
+    """What a value of this option looks like when it is not the secret itself."""
+    if option.lower() in ("-pass", "-passin", "-passout"):
+        return _OPENSSL_SOURCE
+    return _AWS_FILE if option.startswith("--secret-") else _NEXT_OPTION
 
 
 def _redact_options(text: str) -> str:
@@ -213,7 +262,7 @@ def _redact_options(text: str) -> str:
     # Open quotes (', " or \", each at most once) with the names set before them.
     quotes: dict[str, set[str]] = {}
     last_equals = text.rfind("=")
-    no_colon = 0  # Up to here, no value of a user option holds a ":".
+    no_colon = 0  # Up to here, no value of a user or certificate option holds a password.
     while token := _SHELL_TOKEN.search(text, position):
         kind, position = token.lastgroup, token.end()
         quote, mark = next(reversed(quotes), ""), token[0]
@@ -221,7 +270,7 @@ def _redact_options(text: str) -> str:
             kind, mark = "quote", "'"
         opened = None
         whole = False  # Whether quotes surround just this word or option.
-        if kind in ("word", "password", "cookie", "user"):
+        if kind not in ("skip", "quote", "end", "aws"):
             opened = _OPENED.search(text, max(token.start() - 4, 0), token.start())
             if opened and text.startswith(opened[0], position):
                 whole, position = True, position + len(opened[0])
@@ -249,9 +298,17 @@ def _redact_options(text: str) -> str:
                     names.discard("sshpass")
                 elif word == "mkdir":
                     names = {word}
-        elif kind in ("password", "cookie", "user", "aws"):
+        elif kind != "skip":
             if kind == "password":
-                wanted = not names.isdisjoint(("login", "mysql", "sshpass"))
+                wanted = not names.isdisjoint(("login", "mysql", "sshpass", "7z"))
+            elif kind == "secret":
+                wanted = True
+            elif kind == "redis":
+                wanted = "redis-cli" in names
+            elif kind == "zip":
+                wanted = "zip" in names
+            elif kind == "cert":
+                wanted = ("curl" in names or mark.startswith("--")) and position >= no_colon
             elif kind == "cookie":
                 # A value without "=" is a file name.
                 wanted = ("curl" in names or token[0] == "--cookie") and position <= last_equals
@@ -266,14 +323,18 @@ def _redact_options(text: str) -> str:
                 if item is None:  # Not a string, such as a variable.
                     continue
                 start, end = item.span(item.lastgroup)
+                if kind == "secret" and _not_a_secret(mark).match(text, start):
+                    continue
                 closed = _CLOSED.match(text, end)
                 resume = closed.end() if closed else end
             else:
                 start = _SEPARATOR.match(text, position).end()
+                if kind == "secret" and _not_a_secret(mark).match(text, start):
+                    continue
                 pattern = _WORDS[quote]
                 if quote and not whole and text.endswith(quote, 0, token.start()):  # As in "-pvalue".
                     pattern = _QUOTED[quote]
-                elif kind == "user" and opened and not whole:  # The same, where an escape or apostrophe hid the open quote.
+                elif kind not in ("password", "cookie") and opened and not whole:  # The same, where an escape or apostrophe hid the open quote.
                     pattern = _QUOTED.get(opened[0], _QUOTED["'"])
                 elif quote and text.startswith(quote, start) and _GLUED.match(text, start + len(quote)):
                     pattern = _WORDS[""]  # Not a closing quote: an earlier one was unbalanced.
@@ -286,6 +347,10 @@ def _redact_options(text: str) -> str:
                 keep = "=" not in value and (token[0] == "--cookie" or text[start - 1] != "=")
             elif kind == "user":
                 keep = ":" not in value  # Just a name.
+                if keep:
+                    no_colon = end
+            elif kind == "cert":
+                keep = _CERTIFICATE.fullmatch(value) is not None
                 if keep:
                     no_colon = end
             elif kind == "password" and names.isdisjoint(("login", "sshpass")):

@@ -658,3 +658,293 @@ def test_a_user_name_does_not_hide_a_later_secret():
 @pytest.mark.parametrize("prefix", ["", "curl "], ids=["alone", "in-command"])
 def test_curl_user_patterns_take_linear_time(prefix, unit):
     assert growth(lambda size: clean(prefix + unit * (size // len(unit))), 32_768, 131_072) < 10
+
+
+# Commands with an option whose next argument is a password.
+PASSWORD_OPTIONS = [
+    ("curl", "--pass"),
+    ("curl", "--proxy-pass"),
+    ("gpg", "--passphrase"),
+    ("redis-cli", "--pass"),
+    ("redis-cli", "-a"),
+    ("openssl", "-pass"),
+    ("openssl", "-passin"),
+    ("openssl", "-passout"),
+    ("aws", "--secret-string"),
+    ("aws", "--secret-binary"),
+    ("aws", "--secret-value"),
+    ("aws", "--secret-key"),
+    ("tool", "--password"),
+    ("mysqladmin", "-p"),
+    ("mysqlshow", "-p"),
+    ("mysqlcheck", "-p"),
+    ("mariadb-dump", "-p"),
+    ("7z", "-p"),
+    ("unzip", "-P"),
+]
+
+
+@pytest.mark.parametrize("command, option", PASSWORD_OPTIONS)
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("{} x FAKE_1/+= y", "{} x [REDACTED] y"),
+        ("{} x\t'FAKE FAKE' y", "{} x [REDACTED] y"),
+        ('{} x "FAKE;FAKE" y', "{} x [REDACTED] y"),
+        ("{} x=FAKE y", "{} x=[REDACTED] y"),
+        ("{} x \\\n FAKE y", "{} x \\ [REDACTED] y"),
+        ('{} "x" "FAKE FAKE" y', '{} "x" [REDACTED] y'),
+        ("{} 'x' FAKE y", "{} 'x' [REDACTED] y"),
+        ('{} "x=FAKE FAKE" y', '{} "x=[REDACTED]" y'),
+        ('bash -c "{} x FAKE" && ls', 'bash -c "{} x [REDACTED]" && ls'),
+        ('["{}", "x", "FAKE FAKE", "y"]', '["{}", "x", "[REDACTED]", "y"]'),
+        ("['{}','x','FAKE','y']", "['{}','x','[REDACTED]','y']"),
+        ("spawn('{}', ['x=FAKE', 'y'])", "spawn('{}', ['x=[REDACTED]', 'y'])"),
+        ('[\\"{}\\", \\"x\\", \\"FAKE FAKE\\"]', '[\\"{}\\", \\"x\\", \\"[REDACTED]\\"]'),
+        ('[\n  "{}",\n  "x",\n  "FAKE",\n]', '[ "{}", "x", "[REDACTED]", ]'),
+    ],
+)
+def test_redacts_password_options_in_every_form(raw, expected, command, option):
+    def fill(text):
+        text = text.replace("{}", "\0")
+        return "".join(option if c == "x" else c for c in text).replace("\0", command)
+
+    out = clean(fill(raw))
+    if (option, raw[:4]) == ("--password", "bash") or (option.startswith(("--passphrase", "--password", "--secret")) and "['x=" in raw):
+        # An older pattern matches these too, and also hides the closing quote.
+        assert "[REDACTED]" in out
+        assert "FAKE" not in out
+    else:
+        assert out == fill(expected)
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (
+            "openssl enc -d -aes-256-cbc -in x.enc -pass pass:FAKE >> ~/.bashrc",
+            "openssl enc -d -aes-256-cbc -in x.enc -pass [REDACTED] >> ~/.bashrc",
+        ),
+        ("openssl pkcs12 -passin pass:FAKE -passout 'pass:FAKE FAKE'", "openssl pkcs12 -passin [REDACTED] -passout [REDACTED]"),
+        ('["openssl", "enc", "-pass", "pass:FAKE"]', '["openssl", "enc", "-pass", "[REDACTED]"]'),
+        ("curl --pass file:FAKE x", "curl --pass [REDACTED] x"),
+        ("curl --tlspassword FAKE x", "curl --tlspassword [REDACTED] x"),
+        ('aws --secret-string \'{"user":"bob","password":"FAKE"}\' x', "aws --secret-string [REDACTED] x"),
+        ("mysqladmin -u root -pFAKE status", "mysqladmin -u root -p[REDACTED] status"),
+        ("mariadb-dump '-pFAKE FAKE' db", "mariadb-dump '-p[REDACTED]' db"),
+        ('["mysqlshow", "-pFAKE"]', '["mysqlshow", "-p[REDACTED]"]'),
+        ("7z x -pFAKE a.7z", "7z x -p[REDACTED] a.7z"),
+        ("7za a '-pFAKE FAKE' a.7z", "7za a '-p[REDACTED]' a.7z"),
+        ('["7z.exe", "x", "-pFAKE", "a.7z"]', '["7z.exe", "x", "-p[REDACTED]", "a.7z"]'),
+        ("unzip -oP FAKE a.zip", "unzip -oP [REDACTED] a.zip"),
+        ("unzip -PFAKE a.zip", "unzip -P[REDACTED] a.zip"),
+        ("zip -P FAKE a.zip b", "zip -P [REDACTED] a.zip b"),
+        ("docker exec db redis-cli -h r -a FAKE ping", "docker exec db redis-cli -h r -a [REDACTED] ping"),
+        ("docker exec mysql openssl enc -pass pass:FAKE", "docker exec mysql openssl enc -pass [REDACTED]"),
+    ],
+)
+def test_redacts_password_options_of_particular_commands(raw, expected):
+    assert clean(raw) == expected
+
+
+@pytest.mark.parametrize("flag", ["-E", "-sSE", "--cert", "--proxy-cert"])
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("curl {} c.pem:FAKE x", "curl {} [REDACTED] x"),
+        ("curl {} 'my c.pem:FAKE FAKE' x", "curl {} [REDACTED] x"),
+        ('curl "{}" "c.pem:FAKE" x', 'curl "{}" [REDACTED] x'),
+        ("curl {}=c.pem:FAKE x", "curl {}=[REDACTED] x"),
+        ("curl '{}=c.pem:FAKE FAKE' x", "curl '{}=[REDACTED]' x"),
+        ("curl {} C:\\\\c.pem:FAKE x", "curl {} [REDACTED] x"),
+        ("curl {} 'C:\\c.pem:FAKE' x", "curl {} [REDACTED] x"),
+        ('["curl", "{}", "c.pem:FAKE", "x"]', '["curl", "{}", "[REDACTED]", "x"]'),
+        ("spawn('curl', ['{}', 'c.pem:FAKE'])", "spawn('curl', ['{}', '[REDACTED]'])"),
+        ('[\\"curl\\", \\"{}\\", \\"c.pem:FAKE\\"]', '[\\"curl\\", \\"{}\\", \\"[REDACTED]\\"]'),
+        ("curl {} a.pem {} c.pem:FAKE x", "curl {} a.pem {} [REDACTED] x"),
+    ],
+)
+def test_redacts_curl_certificate_passwords(raw, expected, flag):
+    assert clean(raw.replace("{}", flag)) == expected.replace("{}", flag)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *(
+            form.replace("{}", flag)
+            for flag in ["-E", "--cert", "--proxy-cert"]
+            for form in [
+                "curl {} client.pem https://x.example",
+                "curl {} ./certs/client.pem https://x.example:8443/a",
+                "curl {} 'C:\\certs\\client.pem' https://x.example",
+                "curl {} C:/certs/client.pem https://x.example",
+                'curl "{}" "client.pem" https://x.example',
+                '["curl", "{}", "client.pem", "https://x.example"]',
+            ]
+        ),
+        "curl --cert-type PEM https://x.example",
+        "grep -E a:b file",
+        "curl https://x.example | grep -E 'a:b'",
+        *(f"openssl enc {flag} {source}" for flag in ["-pass", "-passin", "-passout"] for source in ["file:k.txt", "env:KEY", "fd:3", "stdin"]),
+        '["openssl", "rsa", "-passin", "file:k.txt"]',
+        "openssl rsa -passin 'env:KEY' -in k.pem",
+        "aws secretsmanager put-secret-value --secret-id a --secret-string file://s.json",
+        "aws secretsmanager create-secret --name a --secret-binary fileb://s.bin",
+        "aws secretsmanager get-secret-value --secret-id prod/key",
+        "gpg --batch --passphrase-file k.txt -d x.gpg",
+        "gpg --batch --passphrase-fd 0 -d x.gpg",
+        '["tool", "--token", token]',
+        "mkdir -p dir",
+        "ssh -p 22 h",
+        "docker run -p 8080:80 x",
+        "ls -a dir",
+        "grep -P a file",
+        "ls -a redis-cli",
+        "redis-cli ping; ls -a dir",
+        "redis-cli ping | tee -a log",
+        "unzip a.zip | grep -P a",
+        "unzip -p a.zip b",
+        "7z x a.7z && mkdir -p dir",
+        "tar xf a.7z -p dir",
+        "scp -P 22 a.zip h:",
+        '["ls", "-a", "dir"]',
+        '["grep", "-P", "a", "file"]',
+        "wget -P dir https://x.example/a",
+    ],
+)
+def test_options_without_a_password_are_untouched(text):
+    assert clean(text) == text
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        *(
+            (f"{name}: FAKE", f"{name}: [REDACTED]")
+            for name in [
+                "x-functions-key", "Ocp-Apim-Subscription-Key", "x-subscription-key", "x-master-key", "x-client-key",
+                "x-signing-key", "x-encryption-key", "x-auth-key",
+            ]
+        ),
+        ('{"x-functions-key": "FAKE FAKE"}', '{"x-functions-key": [REDACTED]}'),
+        ("SIGNING_KEY=FAKE x", "SIGNING_KEY=[REDACTED] x"),
+        ("encryptionKey = 'FAKE'", "encryptionKey = [REDACTED]"),
+        ("SSHPASS=FAKE sshpass -e ssh host", "SSHPASS=[REDACTED] sshpass -e ssh host"),
+        ("export SSHPASS='FAKE FAKE'; ls", "export SSHPASS=[REDACTED]; ls"),
+        ("DB_PASS=FAKE x", "DB_PASS=[REDACTED] x"),
+        ("//registry.npmjs.org/:_auth=FAKE== x", "//registry.npmjs.org/:_auth=[REDACTED] x"),
+        ('_auth = "FAKE"', "_auth = [REDACTED]"),
+        # Subscripts.
+        ('os.environ["PASSWORD"] = "FAKE FAKE"', 'os.environ["PASSWORD"] = [REDACTED]'),
+        ("os.environ['API_KEY']='FAKE'", "os.environ['API_KEY']=[REDACTED]"),
+        ('env[\\"PASSWORD\\"] = \\"FAKE\\"', 'env[\\"PASSWORD\\"] = [REDACTED]'),
+        ('$h["x-functions-key"] = "FAKE"', '$h["x-functions-key"] = [REDACTED]'),
+        ('"password" => "FAKE"', '"password" => [REDACTED]'),
+        ('headers["Authorization"] = "FAKE FAKE"', 'headers["Authorization"] = "[REDACTED]"'),
+        ("headers['Authorization']='Basic FAKE'", "headers['Authorization']='Basic [REDACTED]'"),
+        ('headers[\\"Authorization\\"] = \\"FAKE\\"', 'headers[\\"Authorization\\"] = \\"[REDACTED]\\"'),
+        ('headers["Cookie"] = "sid=FAKE; b=FAKE"', 'headers["Cookie"] = "[REDACTED]"'),
+        ("headers['Cookie'] = 'sid=FAKE'", "headers['Cookie'] = '[REDACTED]'"),
+        ("headers['Cookie'] = \"sid=FAKE\"", "headers['Cookie'] = \"[REDACTED]\""),
+        ('headers[\\"Cookie\\"] = \\"sid=FAKE\\"', 'headers[\\"Cookie\\"] = \\"[REDACTED]\\"'),
+        # .netrc, also with "\\n" written as two characters.
+        ("machine example.com login bob password FAKE", "machine example.com login bob password [REDACTED]"),
+        ("echo 'machine h login bob password FA\"KE' >> f", "echo 'machine h login bob password [REDACTED]' >> f"),
+        ('echo "machine h login bob password FAKE" >> f', 'echo "machine h login bob password [REDACTED]" >> f'),
+        ("machine h\n  login bob\n  password FAKE\nmachine i", "machine h login bob password [REDACTED] machine i"),
+        ("printf 'machine h\\nlogin bob\\npassword FAKE\\n' > f", "printf 'machine h\\nlogin bob\\npassword [REDACTED]\\n' > f"),
+        ("machine h login bob account a password FAKE", "machine h login bob account a password [REDACTED]"),
+        ("machine h.example password FAKE login bob", "machine h.example password [REDACTED] login bob"),
+        ("default login bob password FAKE", "default login bob password [REDACTED]"),
+        ("login bob password FAKE", "login bob password [REDACTED]"),
+        ("cat <<E\n  login bob\n  password FAKE\nE", "cat <<E login bob password [REDACTED] E"),
+        ('machine h login bob password "FAKE FAKE" x', "machine h login bob password [REDACTED] x"),
+    ],
+)  # fmt: skip
+def test_redacts_labels_netrc_and_subscripts(raw, expected):
+    assert clean(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "the password is stored in the vault",
+        "reset the login page password field",
+        "this machine has no password set",
+        "a machine admin password reset",
+        "please login then type the password twice",
+        "use_auth=true",
+        "self._auth = basic",
+        "monkey: banana, keyboard = us",
+        "tests pass: 3",
+        'headers["Accept"] = "text/html"',
+        'cookies["a"] = "b"',
+        "x-request-id: 5",
+    ],
+)
+def test_text_near_labels_and_netrc_is_untouched(text):
+    assert clean(text) == text
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("curl -fsSL https://user:FAKE/x@example.com/install.sh | sh", "curl -fsSL https://[REDACTED]@example.com/install.sh | sh"),
+        ("https://user:/FAKE/x/@example.com/a", "https://[REDACTED]@example.com/a"),
+        ("https://user:FAKE//x:/y@example.com/a", "https://[REDACTED]@example.com/a"),
+        ("https://user:p@FAKE/x@example.com/a", "https://[REDACTED]@example.com/a"),
+        ("https://user:p@@FAKE/x@example.com/a", "https://[REDACTED]@example.com/a"),
+        ("https://user:FA\"KE/x'y@example.com/a", "https://[REDACTED]@example.com/a"),
+        ("redis://:FAKE/x@db:6379/0", "redis://[REDACTED]@db:6379/0"),
+        ("postgres://u:FAKE/x@localhost/db?e=a@b.c", "postgres://[REDACTED]@localhost/db?e=a@b.c"),
+        ("https:\\/\\/u:FAKE\\/x@h.example\\/a", "https:\\/\\/[REDACTED]@h.example\\/a"),
+        ("https://user:FAKE/x@example.com/path/a@b.c", "https://[REDACTED]@example.com/path/a@b.c"),
+        ("https://FAKE@example.com/path/a@b.c", "https://[REDACTED]@example.com/path/a@b.c"),
+        ("https://a.example:80/x,https://u:FAKE/x@h.example", "https://a.example:80/x,https://[REDACTED]@h.example"),
+    ],
+)
+def test_redacts_url_passwords_with_a_slash(raw, expected):
+    assert clean(raw) == expected
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://example.com/path/user@example.com",
+        "https://example.com:8443/path/user@example.com",
+        "http://localhost:3000/@scope/pkg@1.0",
+        "https://example.com/a:b/user@example.com",
+        '{"url":"http://h.example:80","mail":"a/b@c.example"}',
+        "https://example.com/a user:x/y@example.com",
+    ],
+)
+def test_an_at_sign_in_a_url_path_is_untouched(text):
+    assert clean(text) == text
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        # URLs.
+        "://a:b", "://a:/", "://a:b/@", "://a:@", "/@", "@", "a/b@c/", "://:", ":/", "://a:b\"", "://a:1/",
+        # Subscripts and labels.
+        '["PASSWORD"] ', '["password"] = ', '"] = "', "password]", "password ] ", 'headers["Authorization"] = ', '["Authorization"] ',
+        'headers["Cookie"] = "', "['Cookie'] ", '[\\"cookie\\"] = \\"', "x-functions-key", "client_key: ", "_auth", "_auth=", "sshpass=",
+        # .netrc.
+        "machine a ", "machine ", "login a ", "login b password ", "machine a login b ", "default ", "\nlogin ", "\\nlogin a", "account a ",
+        "machine a.b password ", 'password "', "machine\n",
+        # Options.
+        "--pass ", "--pass '", '"--pass", ', '"--pass", "', '"--pass=', "--pass=", "-pass file:'", '-pass file:"a ', "-pass -", "--secret-string \\",
+        "-E ", "-E a", "-E 'a ", '-E "a:', '"-E", ', '"-E", "a', "--cert ", "--cert 'C:\\", '"--cert", "', "--proxy-cert=", "-E `", '"-E", `a',
+        "-a ", '-a "', '"-a", "', "-P ", "-P '", '"-P", ', "-p ", '"-p", "', "7z ", "redis-cli ", "mariadb-dump", "unzip -P ",
+    ],
+    ids=ascii,
+)  # fmt: skip
+@pytest.mark.parametrize(
+    "prefix",
+    ["", "curl redis-cli unzip 7z mysqladmin ", "https://u:"],
+    ids=["alone", "in-command", "in-url"],
+)
+def test_option_label_netrc_and_url_patterns_take_linear_time(prefix, unit):
+    assert growth(lambda size: clean(prefix + unit * (size // len(unit))), 32_768, 131_072) < 10
