@@ -344,3 +344,59 @@ def test_ordinary_flags_stay_readable_when_quoted_or_listed(tmp_path, capsys, co
     out = capsys.readouterr().out
     assert (json.dumps(command)[1:-1] if mode else command) in out
     assert "[REDACTED]" not in out
+
+
+CURL_USER_CODE = [
+    # Code that runs curl with the items {}, as a shell command.
+    "python -c 'import subprocess; subprocess.run([{}])'",
+    "echo '[{}]'",
+    "node -e 'spawn(\"curl\", [{}])'",
+    "node -e 'execFile(\"curl\", [{}], cb)'",
+]
+
+
+def curl_user_commands(value):
+    for flag in ("-u", "--user", "--proxy-user"):
+        attached = f"{flag}{value}" if flag == "-u" else f"{flag}={value}"
+        for items in ([flag, value], [attached]):
+            for code in CURL_USER_CODE:
+                argv = items if "node" in code else ["curl", *items]
+                for separator in (", ", ",\n  "):
+                    command = code.replace("{}", separator.join(f'"{item}"' for item in argv))
+                    yield command
+                    yield command.translate(str.maketrans("\"'", "'\""))
+        for quote in "\"'":
+            yield f"curl {quote}{flag}{quote} {quote}{value}{quote} https://x.example"
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+@pytest.mark.parametrize("command", list(curl_user_commands("bob:FAKECRED")))
+def test_listed_curl_passwords_never_reach_the_output(tmp_path, capsys, command, mode):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command=f"{command} | tee ~/.bashrc")])
+    assert main([str(log), *mode]) >= 2
+    out = capsys.readouterr().out
+    assert "[REDACTED]" in out
+    assert "FAKECRED" not in out
+
+
+@pytest.mark.parametrize("mode", [[], ["--json"]], ids=["text", "json"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        *curl_user_commands("bob"),
+        "python -c 'run([\"curl\", \"-u\", creds_var])'",
+        "python -c 'run([\"curl\", \"--user\", user_pass])'",
+        "python -c 'run([\"curl\", \"--proxy-user\", user_pass])'",
+        "python -c 'run([\"python\", \"-u\", \"script.py\"])'",
+        "python -c 'run([\"git\", \"push\", \"-u\", \"origin\", \"main\"])'",
+        "python -u script.py",
+        "git push -u origin main",
+    ],
+)
+def test_user_options_without_a_password_stay_readable(tmp_path, capsys, command, mode):
+    log = write_log(tmp_path / "s.jsonl", [call("Bash", command=f"{command} | tee ~/.bashrc")])
+    assert main([str(log), *mode]) == 2
+    out = capsys.readouterr().out
+    command = " ".join(command.split())
+    assert (json.dumps(command)[1:-1] if mode else command) in out
+    assert "[REDACTED]" not in out

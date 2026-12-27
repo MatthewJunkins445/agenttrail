@@ -166,6 +166,7 @@ _SHELL_TOKEN = re.compile(
     r"""|(?<![\w.-])(?<!-[ugoU][ ])(?<!--(?:user|name)[ =])(?<!--group[ =])"""
     r"""(?P<word>curl|docker|podman|login|mysql|mysqldump|mariadb|sshpass|ssh|scp|sftp|rsync|mkdir|aws|configure)(?:\.exe)?(?=["']?[\s\\`,])"""
     r"""|(?<![^\s"'])(?P<password>-p)"""
+    r"""|(?<![^\s"'])(?P<user>-[aBfgGiIjJklLnNOqRsSvZ0-46#]{0,8}[uU]|--(?:proxy-)?user(?=[\s=\\`"']))"""
     r"""|(?<![^\s"'])(?P<cookie>-[afgGijklLnNOqRsSv0-46#]{0,8}b|--cookie(?=[\s=\\`"']))"""
     r"""|(?<![\w-])(?P<aws>aws_(?:secret_access_key|session_token)(?![\w-])["']?"""
     # Options may stand between the name and the value. Flags take no argument.
@@ -183,16 +184,18 @@ _WORDS = {
 _WORDS['\\"'] = _WORDS['"']
 _QUOTED = {
     '"': re.compile(r'(?:[^"\\]|\\.)++', re.S),
-    '\\"': re.compile(r'(?:[^"\\]|\\[^"])++'),
-    "'": re.compile(r"[^']++"),
+    '\\"': re.compile(r'(?:\\{3}"|[^"\\]|\\[^"])++'),
+    "\\'": re.compile(r"(?:\\{3}'|[^'\\]|\\[^'])++"),
+    # In code, \' does not end the string. In a shell it does, but the word goes on.
+    "'": re.compile(r"(?:[^']|(?<=\\)'(?=[^\s,;)\]]))++"),
 }
 _QUOTE = r"""(?:'\\''|\\?["'])"""
 _OPENED = re.compile(rf"{_QUOTE}\Z")
 _CLOSED = re.compile(_QUOTE)
 # The next string of a list such as ["-p", "value"], after the first closing quote.
 _ITEM = re.compile(
-    r"""\s*+,\s*+[A-Za-z]{0,2}+(?:'\\''(?P<shell>[^']++)|"(?P<double>(?:[^"\\]|\\.)++)|'(?P<single>(?:[^'\\]|\\.)++)"""
-    r"""|\\"(?P<escaped>(?:\\{3}"|[^"\\]|\\[^"])++)|\\'(?P<escaped_single>(?:\\{3}'|[^'\\]|\\[^'])++))""",
+    r"""\s*+,(?:\s|\\[nrt])*+[A-Za-z]{0,2}+(?:'\\''(?P<shell>[^']++)|"(?P<double>(?:[^"\\]|\\.)++)|'(?P<single>(?:[^'\\]|\\.)++)"""
+    r"""|\\"(?P<escaped>(?:\\{3}"|[^"\\]|\\[^"])++)|\\'(?P<escaped_single>(?:\\{3}'|[^'\\]|\\[^'])++)|`(?P<template>[^`]++))""",
     re.S,
 )
 _LIST = re.compile(r"\s*+,")
@@ -210,13 +213,15 @@ def _redact_options(text: str) -> str:
     # Open quotes (', " or \", each at most once) with the names set before them.
     quotes: dict[str, set[str]] = {}
     last_equals = text.rfind("=")
+    no_colon = 0  # Up to here, no value of a user option holds a ":".
     while token := _SHELL_TOKEN.search(text, position):
         kind, position = token.lastgroup, token.end()
         quote, mark = next(reversed(quotes), ""), token[0]
         if quote == "'" and mark == "\\'":  # No escapes in single quotes.
             kind, mark = "quote", "'"
+        opened = None
         whole = False  # Whether quotes surround just this word or option.
-        if kind in ("word", "password", "cookie"):
+        if kind in ("word", "password", "cookie", "user"):
             opened = _OPENED.search(text, max(token.start() - 4, 0), token.start())
             if opened and text.startswith(opened[0], position):
                 whole, position = True, position + len(opened[0])
@@ -244,12 +249,14 @@ def _redact_options(text: str) -> str:
                     names.discard("sshpass")
                 elif word == "mkdir":
                     names = {word}
-        elif kind in ("password", "cookie", "aws"):
+        elif kind in ("password", "cookie", "user", "aws"):
             if kind == "password":
                 wanted = not names.isdisjoint(("login", "mysql", "sshpass"))
             elif kind == "cookie":
                 # A value without "=" is a file name.
                 wanted = ("curl" in names or token[0] == "--cookie") and position <= last_equals
+            elif kind == "user":
+                wanted = ("curl" in names or token[0] == "--proxy-user") and position >= no_colon
             else:
                 wanted = "configure" in names
             if not wanted:
@@ -266,6 +273,8 @@ def _redact_options(text: str) -> str:
                 pattern = _WORDS[quote]
                 if quote and not whole and text.endswith(quote, 0, token.start()):  # As in "-pvalue".
                     pattern = _QUOTED[quote]
+                elif kind == "user" and opened and not whole:  # The same, where an escape or apostrophe hid the open quote.
+                    pattern = _QUOTED.get(opened[0], _QUOTED["'"])
                 elif quote and text.startswith(quote, start) and _GLUED.match(text, start + len(quote)):
                     pattern = _WORDS[""]  # Not a closing quote: an earlier one was unbalanced.
                 value = pattern.match(text, start)
@@ -275,6 +284,10 @@ def _redact_options(text: str) -> str:
             value = text[start:end]
             if kind == "cookie":
                 keep = "=" not in value and (token[0] == "--cookie" or text[start - 1] != "=")
+            elif kind == "user":
+                keep = ":" not in value  # Just a name.
+                if keep:
+                    no_colon = end
             elif kind == "password" and names.isdisjoint(("login", "sshpass")):
                 # "mysql -p -e x" has no value; "ssh mysql -p 22" is a port.
                 spaced = start > position

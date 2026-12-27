@@ -536,3 +536,125 @@ def test_quoted_and_listed_flags_without_a_secret_are_untouched(text):
 )
 def test_quoted_flag_list_and_cookie_patterns_take_linear_time(prefix, unit):
     assert growth(lambda size: clean(prefix + unit * (size // len(unit))), 32_768, 131_072) < 10
+
+
+CURL_USER_FLAGS = ["-u", "-U", "-sSu", "--user", "--proxy-user"]
+
+
+@pytest.mark.parametrize("flag", CURL_USER_FLAGS)
+@pytest.mark.parametrize(
+    "raw",
+    [
+        # {} is the option and FAKE the only text to hide. Quoted items keep their quotes.
+        'subprocess.run(["curl", "{}", "bob:FAKE", "https://x.example"])',
+        "subprocess.run(['curl', '{}', 'bob:FAKE', 'https://x.example'])",
+        '["curl","{}","bob:FAKE","https://x.example"]',
+        "spawn('curl', ['{}', 'bob:FAKE', 'https://x.example'])",
+        'execFile("/usr/bin/curl", ["{}", "bob:FAKE"], cb)',
+        "spawn('curl', ['{}', `bob:FAKE`])",
+        '["curl.exe", "{}", "bob smith:FAKE FAKE", "x"]',
+        "['curl', '{}', 'bob:FA\\'KE \"FAKE', 'x']",
+        '[\\"curl\\", \\"{}\\", \\"bob:FAKE\\", \\"x\\"]',
+        "python -c 'run(['\\''curl'\\'', '\\''{}'\\'', '\\''bob:FAKE'\\''])' x",
+        '["curl", "https://x.example/?a=1&b=2", "-d", "a; b", "{}", "bob:FAKE"]',
+        '[\n  "curl",\n  "-s",\n  "{}",\n  "bob:FAKE",\n  "https://x.example",\n]\nls',
+        # Code inside a JSON string, where a new line is the two characters "\\n".
+        '"run([\\"curl\\",\\n  \\"{}\\",\\n  \\"bob:FAKE\\"])"',
+        "spawn('curl', [\r\n  '{}',\r\n  'bob:FAKE',\r\n]);",
+    ],
+)
+def test_redacts_curl_user_passwords_in_lists(raw, flag):
+    raw = raw.replace("{}", flag)
+    start = raw.index("bob")
+    end = next(i for i in range(raw.rindex("FAKE") + 4, len(raw)) if raw[i] in "\"'`\\")
+    assert clean(raw) == " ".join((raw[:start] + "[REDACTED]" + raw[end:]).split())
+
+
+@pytest.mark.parametrize("flag", ["-u", "-U", "-sSu", "--user=", "--proxy-user="])
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ('["curl", "{}bob:FAKE", "x"]', '["curl", "{}[REDACTED]", "x"]'),
+        ("['curl', '{}bob:FAKE FAKE', 'x']", "['curl', '{}[REDACTED]', 'x']"),
+        ("['curl', '{}bob:FA\\'KE', 'x']", "['curl', '{}[REDACTED]', 'x']"),
+        ('[\n"curl",\n"{}bob:FAKE",\n"x"\n]', '[ "curl", "{}[REDACTED]", "x" ]'),
+        ('[\\"curl\\", \\"{}bob:FAKE\\"]', '[\\"curl\\", \\"{}[REDACTED]\\"]'),
+        ('[\\"curl\\", \\"{}bob:FAKE FAKE\\", \\"x\\"]', '[\\"curl\\", \\"{}[REDACTED]\\", \\"x\\"]'),
+        ("[\\'curl\\', \\'{}bob:FAKE FAKE\\', \\'x\\']", "[\\'curl\\', \\'{}[REDACTED]\\', \\'x\\']"),
+        ('[\\"curl\\", \\"{}bob:FA\\\\\\"KE\\", \\"x\\"]', '[\\"curl\\", \\"{}[REDACTED]\\", \\"x\\"]'),
+        # An apostrophe before the option must not cut the password at "&".
+        ("sh -c '[\"curl\", \"it'\\''s\", \"{}bob:FA&KE\"]'", "sh -c '[\"curl\", \"it'\\''s\", \"{}[REDACTED]\"]'"),
+        ("spawn('curl', ['{}bob:FAKE'])", "spawn('curl', ['{}[REDACTED]'])"),
+        ('curl "{}bob:FAKE FAKE" x', 'curl "{}[REDACTED]" x'),
+        ("curl '{}bob:FAKE' x", "curl '{}[REDACTED]' x"),
+    ],
+)
+def test_redacts_curl_user_passwords_attached_to_a_quoted_option(raw, expected, flag):
+    assert clean(raw.replace("{}", flag)) == expected.replace("{}", flag)
+
+
+@pytest.mark.parametrize("flag", CURL_USER_FLAGS)
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ('curl "{}" "bob:FAKE" x', 'curl "{}" [REDACTED] x'),
+        ("curl '{}' 'bob:FAKE FAKE' x", "curl '{}' [REDACTED] x"),
+        ('curl "{}" bob:FAKE x', 'curl "{}" [REDACTED] x'),
+        ('"curl" "{}" \\\n "bob:FAKE" x', '"curl" "{}" \\ [REDACTED] x'),
+        ('bash -c "curl \\"{}\\" \\"bob:FAKE\\" x" y', 'bash -c "curl \\"{}\\" [REDACTED] x" y'),
+        ("bash -c \"curl '{}' 'bob:FAKE' x\" y", "bash -c \"curl '{}' [REDACTED] x\" y"),
+    ],
+)
+def test_redacts_curl_user_passwords_after_a_quoted_option(raw, expected, flag):
+    assert clean(raw.replace("{}", flag)) == expected.replace("{}", flag)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        *(
+            form.replace("{}", flag)
+            for flag in CURL_USER_FLAGS
+            for form in [
+                '["curl", "{}", "bob", "https://x.example"]',
+                "spawn('curl', ['{}', 'bob', 'https://x.example'])",
+                '["curl", "{}", creds_var, "https://x.example"]',
+                "['curl', '{}', user_pass, 'https://x.example']",
+                'curl "{}" "bob" https://x.example',
+                'curl "{}" "$CREDS" https://x.example',
+            ]
+        ),
+        '["curl", "-ubob", "https://x.example"]',
+        '["curl", "--user=bob", "https://x.example"]',
+        '["curl", "--proxy-user=bob", "https://x.example"]',
+        '["curl", "--user-agent", "a:b", "https://x.example"]',
+        '["python", "-u", "script.py"]',
+        '["git", "push", "-u", "origin", "main"]',
+        '["git", "push", "-u", "origin", "main:dev"]',
+        '["docker", "run", "-u", "1000:1000", "x"]',
+        "['docker', 'run', '--user', '1000:1000', 'x']",
+        'run(["curl", "x"]); run(["docker", "run", "-u", "1000:1000", "x"])',
+    ],
+)
+def test_user_options_without_a_curl_password_are_untouched(text):
+    assert clean(text) == text
+
+
+def test_a_user_name_does_not_hide_a_later_secret():
+    # The missing quote makes the name run to the end of the text.
+    assert "FAKE" not in clean('curl "-u" "bob -b a=FAKE')
+    assert "FAKE" not in clean('["curl", "-u", "bob", "-u", "bob:FAKE", "-b", "a=FAKE"]')
+
+
+@pytest.mark.parametrize(
+    "unit",
+    [
+        '"-u", ', "'-u', '", '"-u", "a', '"-u", "a:', "'-u', \"- ", '\\"-u\\", ', "'\\''-u'\\'' ", '"-u" ', "'-u' ", '-u"a"',
+        '"-ua', "'-ua\\'", '"--user=', "'--user=a:", '"--user", "', '"--proxy-user", "a:b", ', '"--proxy-user" ', '"-u", `', '"-u", `a:',
+        '"-u", "\\', '"-u",\n', '"curl", "-u", ', '["curl", "-u", "bob"], ', '["curl", "-u", "bob:FAKE"], ',
+    ],
+    ids=ascii,
+)  # fmt: skip
+@pytest.mark.parametrize("prefix", ["", "curl "], ids=["alone", "in-command"])
+def test_curl_user_patterns_take_linear_time(prefix, unit):
+    assert growth(lambda size: clean(prefix + unit * (size // len(unit))), 32_768, 131_072) < 10
